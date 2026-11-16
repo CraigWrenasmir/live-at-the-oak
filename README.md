@@ -50,3 +50,19 @@ Charts are not touched, so max scores and the leaderboard are unaffected.
     .venv/bin/python tools/make_energy.py mabon      # one song
 
 Re-run it only if a song's audio file changes.
+
+## Charts v6 and reviewing where the tiles land
+
+`tools/make_chart_v6.py` writes draft charts to `charts/drafts/` (play them
+with `/?draft`). It charts one instrument at a time (the lead line when there
+is one, otherwise the drum groove), puts sequenced notes exactly on the song's
+fitted beat grid, and uses fixed lane rules. Published charts are not touched.
+
+    .venv/bin/python tools/make_chart_v6.py            # all songs
+    .venv/bin/python tools/review_chart.py             # measure published charts
+    .venv/bin/python tools/review_chart.py --drafts    # measure the drafts
+    .venv/bin/python tools/render_audit.py mabon 75 30 # song + chart as clicks (drafts; --base for published)
+
+In the game, add `?ticks` to hear a click on every tile, e.g.
+`/?demo=mabon&at=75&draft&ticks` (bot plays the draft, clicks on) or
+`/?draft&ticks` to play it yourself.

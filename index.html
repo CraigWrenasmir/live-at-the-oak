@@ -491,6 +491,25 @@ function startPlay() {
       o.start(startAt + bt); o.stop(startAt + bt + 0.05);
     }
   }
+  // ?ticks — chart review: every tile also plays a short click, pitched by
+  // lane (low to high, left to right), placed exactly where the chart says
+  // the note is in the recording. If a click lands on the instrument, the
+  // tile is right. Works with ?demo and ?draft.
+  if (QP.has("ticks") && !(window.OakNative && window.OakNative.song)) {
+    const TICK_HZ = [220, 660, 990, 1480];
+    const from = DEMO ? DEMO_AT : 0;
+    for (const n of chart.notes) {
+      if (n.t < from) continue;
+      const at = startAt + n.t + AUDIO_OFFSET;
+      const o = ctx.createOscillator(), gn = ctx.createGain();
+      o.type = n.lane === 0 ? "sine" : "triangle";
+      o.frequency.value = TICK_HZ[n.lane];
+      gn.gain.setValueAtTime(n.lane === 0 ? 0.5 : 0.3, at);
+      gn.gain.exponentialRampToValueAtTime(0.001, at + 0.06);
+      o.connect(gn); gn.connect(oakDest());
+      o.start(at); o.stop(at + 0.07);
+    }
+  }
   nowPlaying = SONGS[songIdx].title.toUpperCase();
   nowPlayingDiff = difficulty.toUpperCase();
   liveBeatIdx = 0;
