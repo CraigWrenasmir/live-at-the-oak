@@ -228,9 +228,35 @@ def build(slug):
                                on=on, s=float(r[i]), kind=kind, midi=None if midis is None else float(midis[i])))
         stats[kind] = (len(times), kept)
 
-    for kd in ("kick", "snare", "hat"):
-        m = kinds == kd
-        add(d_t[m], d_s[m], kd)
+    # Drums. If ADTOF has transcribed the kit (tools/analyse_drums.py) use it:
+    # it separates kick, snare, hi-hat, tom and cymbal far better than the
+    # three-band guess below, and its hits sit tighter on the grid. Its times
+    # run a constant ~16 ms early against our reference, so they are shifted
+    # onto it; loudness comes from the drum stem's own onset curve.
+    ad_file = ROOT / "analysis" / f"{slug}.drums.json"
+    if ad_file.exists():
+        ad = json.loads(ad_file.read_text())
+        env = librosa.onset.onset_strength(y=stems["drums"], sr=SR, hop_length=HOP)
+        allt = np.array(sorted(t for v in ad.values() for t in v))
+        res = np.array([grid.locate(t)[2] for t in allt]) if len(allt) else np.array([0.0])
+        near = np.abs(res) < 0.03
+        shift = -float(np.median(res[near])) if near.sum() > 20 else 0.0
+        for src, kd in (("kick", "kick"), ("snare", "snare"), ("tom", "tom"), ("hihat", "hat"), ("cymbal", "hat")):
+            t = np.array(ad.get(src, [])) + shift
+            if not len(t):
+                continue
+            f = np.clip((t * SR / HOP).astype(int), 0, len(env) - 1)
+            st_ = np.array([env[max(0, i - 2): i + 4].max() for i in f])
+            add(t, st_, kd if src != "cymbal" else "cym")
+        for e in events:                       # cymbals chart like hats
+            if e["kind"] == "cym":
+                e["kind"] = "hat"
+        drum_src = "ADTOF"
+    else:
+        for kd in ("kick", "snare", "hat"):
+            m = kinds == kd
+            add(d_t[m], d_s[m], kd)
+        drum_src = "band guess"
     add(l_t, l_s, "lead", pitches_at(lead_y, l_t, librosa.note_to_hz("C2"), 6), pitched=True)
     add(b_t, b_s, "bass", pitches_at(stems["bass"], b_t, librosa.note_to_hz("C1"), 4), pitched=True)
 
@@ -292,7 +318,7 @@ def build(slug):
     L_bass, bass_rms, _ = bar_levels(stems["bass"])
 
     def solid(e):                 # worth charting: clearly struck, or part of a repeating figure
-        if e["kind"] in ("kick", "snare", "hat"):
+        if e["kind"] in ("kick", "snare", "tom", "hat"):
             return e["s"] >= 0.12
         return e["s"] >= 0.55 or (e["rep"] and e["s"] >= 0.15)
     by_bar = {}
@@ -320,7 +346,7 @@ def build(slug):
     for b in range(n_bars):
         evs = by_bar.get(b, [])
         n_lead = sum(1 for e in evs if e["kind"] == "lead") if riff_lead[b] >= RIFF_MIN else 0
-        n_drum = sum(1 for e in evs if e["kind"] in ("kick", "snare"))
+        n_drum = sum(1 for e in evs if e["kind"] in ("kick", "snare", "tom"))
         n_bass = sum(1 for e in evs if e["kind"] == "bass") if riff_bass[b] >= RIFF_MIN else 0
         if n_lead >= 3 and L_lead[b] >= 0.3:
             voice.append("lead")
@@ -362,7 +388,7 @@ def build(slug):
             if v is None:
                 continue
             kset = {"lead": ("lead",), "bass": ("bass",),
-                    "drums": ("kick", "snare") if diff == "standard" else ("kick", "snare", "hat")}[v]
+                    "drums": ("kick", "snare", "tom") if diff == "standard" else ("kick", "snare", "tom", "hat")}[v]
             for e in by_bar.get(b, []):
                 if e["kind"] in kset:
                     f = e["pos"] % 1.0
@@ -370,17 +396,24 @@ def build(slug):
                     # beat, plus off-beat hits only when they are clearly accented
                     if diff == "standard" and v == "drums" and f > 1e-6 and e["s"] < 0.55:
                         continue
-                    w = (e["s"] + (0.5 if e["kind"] in ("kick", "snare") else 0) + (0.2 if e["rep"] else 0)
+                    w = (e["s"] + (0.5 if e["kind"] in ("kick", "snare", "tom") else 0) + (0.2 if e["rep"] else 0)
                          + (0.35 if f < 1e-6 else 0.2 if abs(f - 0.5) < 1e-6 else 0))
                     cands.append(dict(e, voice=v, w=w))
         # the most important hits claim their place first; anything closer
         # than the difficulty's minimum spacing to a kept tile is left out
         kept = []
         taken = []
+        BODY = ("kick", "snare", "tom")
         for e in sorted(cands, key=lambda e: -e["w"]):
-            if any(abs(e["tq"] - x) < min_space * 0.97 for x in taken):
-                continue
-            taken.append(e["tq"]); kept.append(e)
+            clash = [k for k in kept if abs(e["tq"] - k["tq"]) < min_space * 0.97]
+            if clash:
+                # hard: kick and snare (or tom) landing together are played together
+                same = [k for k in clash if abs(e["tq"] - k["tq"]) < 1e-6]
+                if not (diff == "hard" and len(clash) == 1 and same and e["kind"] in BODY
+                        and same[0]["kind"] in BODY and e["kind"] != same[0]["kind"]
+                        and (e["kind"] == "kick") != (same[0]["kind"] == "kick")):
+                    continue
+            kept.append(e)
         kept.sort(key=lambda e: e["tq"])
 
         # lanes. Drums are fixed; pitched voices are ranked within each phrase
@@ -393,6 +426,8 @@ def build(slug):
                 return int(np.floor((e["pos"] - beat0) / (2 if BB == 8 else 1))) % 2
             if e["kind"] == "snare":
                 return 2 if e["pos"] % 1.0 < 1e-6 else 3
+            if e["kind"] == "tom":
+                return 2 if e["pos"] % 1.0 < 0.5 else 3       # fills roll across the right hand
             return 3
         i = 0
         while i < len(kept):
@@ -431,7 +466,8 @@ def build(slug):
                         n["len"] = round(float(ln), 3)
             notes.append(n)
             # big hits are doubles (hard): the strongest few accents take two lanes
-            if diff == "hard" and e["s"] >= 0.94 and "len" not in n:
+            paired = any(k is not e and abs(k["tq"] - e["tq"]) < 1e-6 for k in kept[max(0, idx - 2): idx + 3])
+            if diff == "hard" and e["s"] >= 0.94 and "len" not in n and not paired:
                 if e["voice"] == "drums":
                     other = {0: 1, 1: 0, 2: 3, 3: 2}[e["lane"]]
                 else:
@@ -455,7 +491,7 @@ def build(slug):
     vc = Counter(v or "rest" for v in voice)
     print(f"\n{slug}: bpm {grid.bpm:.3f} (grid fit {grid.R:.2f}, phase wander {grid.drift_ms:.0f} ms"
           f"{', uses triplets' if grid.triplets else ''}), {n_bars} bars of {BB} beats"
-          f"{' (half-time feel)' if BB == 8 else ''}{'' if bt_file.exists() else ' [no Beat This! data]'}")
+          f"{' (half-time feel)' if BB == 8 else ''}{'' if bt_file.exists() else ' [no Beat This! data]'}, drums from {drum_src}")
     print(f"  clear-riff bars: lead {100 * (riff_lead >= RIFF_MIN).mean():.0f}%, bass {100 * (riff_bass >= RIFF_MIN).mean():.0f}%")
     print("  detections kept (on the grid): " + ", ".join(f"{k} {b}/{a}" for k, (a, b) in stats.items()))
     print("  you play: " + ", ".join(f"{k} {100 * v // n_bars}%" for k, v in vc.most_common()))
