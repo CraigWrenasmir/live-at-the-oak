@@ -149,9 +149,9 @@
 
 <!-- CALIBRATION -->
 <div id="scrCal" class="screen hidden">
-  <h1>Calibrate</h1>
+  <h1 id="calTitle">Calibrate</h1>
   <div class="card" style="display:flex;flex-direction:column;gap:14px;">
-    <div class="sub">Tap any lane key (or the screen)<br>in time with the click. 8 taps.</div>
+    <div class="sub" id="calIntro" style="line-height:1.6"></div>
     <div id="calStatus">&mdash;</div>
     <button id="btnCalDone">Cancel</button>
   </div>
@@ -284,6 +284,7 @@ let laneFlash = [0,0,0,0];
 const fx = { echoes: [], ambient: [], shards: [], ghosts: [], banner: null,
              comboPop: -9, lastBeat: -1 };   // hit echoes, particles, banners
 let energy = null;                // optional per-song energy curve for the lights
+let songEnd = 0;                  // when the run finishes (the music's end, not the file's)
 let laneHeld = [false,false,false,false];
 const pointerLanes = new Map();   // pointerId -> lane, for touch holds
 let judgements = [];
@@ -510,6 +511,15 @@ function startPlay() {
       o.start(at); o.stop(at + 0.07);
     }
   }
+  // some recordings carry a long silent tail: finish shortly after the last
+  // tile and the last audible moment instead of sitting through it
+  songEnd = chart.duration;
+  if (energy && notes.length) {
+    let lastLoud = 0;
+    for (let i = energy.e.length - 1; i >= 0; i--) if (energy.e[i] > 0.04) { lastLoud = i * energy.step; break; }
+    const lastNote = notes.reduce((m, n) => Math.max(m, n.t + n.len), 0);
+    songEnd = Math.min(chart.duration, Math.max(lastNote + 2.5, lastLoud + 1.5));
+  }
   nowPlaying = SONGS[songIdx].title.toUpperCase();
   nowPlayingDiff = difficulty.toUpperCase();
   liveBeatIdx = 0;
@@ -675,14 +685,21 @@ $("btnScoresBack").onclick = () => show("title");
    handler can run several milliseconds later if the page is busy. We
    keep a running map from the page clock to the audio clock so a press
    is judged at the moment it was made, not the moment we got to it.   */
-let clockEst = -Infinity, clockEstAt = 0;
+let clockEst = -Infinity;
+const clockWin = [];              // [page time, audio time - page time] for the last second
 function sampleClock() {
   if (!ac || ac.state !== "running") return;
   const p = performance.now() / 1000;
-  clockEst = Math.max(ac.currentTime - p, clockEst - (p - clockEstAt) * 0.0003);
-  clockEstAt = p;
+  clockWin.push([p, ac.currentTime - p]);
+  while (clockWin.length && clockWin[0][0] < p - 1.0) clockWin.shift();
+  // The audio clock is only ever read late, never early, so the highest recent
+  // reading is the truest. Only the last second counts: when the audio system
+  // has just started its clock runs ahead for a moment, and that must not stick.
+  let m = -Infinity;
+  for (const w of clockWin) if (w[1] > m) m = w[1];
+  clockEst = m;
 }
-function resetClock() { clockEst = -Infinity; }
+function resetClock() { clockEst = -Infinity; clockWin.length = 0; }
 function audioTimeOf(e) {
   if (e && e.timeStamp > 0 && clockEst > -Infinity) {
     const t = e.timeStamp / 1000 + clockEst;
@@ -1257,8 +1274,8 @@ function frame() {
   const clock = DEMO ? now - DEMO_AT - 1 : now + LEAD_IN;   // demo clips get the chyron too
   const introA = Math.max(0, Math.min(1, clock / 0.5, (7.5 - clock) / 0.8));
   // farewell: the name flickers back up over the last bars
-  const oc = now - (chart.duration - 8);
-  const outroA = Math.max(0, Math.min(1, oc / 0.5, (chart.duration - 0.8 - now) / 0.8));
+  const oc = now - (songEnd - 8);
+  const outroA = Math.max(0, Math.min(1, oc / 0.5, (songEnd - 0.8 - now) / 0.8));
   const chyA = Math.max(introA, outroA);
   const portrait = H > W;
   if (chyA > 0 && nowPlaying) {
@@ -1289,7 +1306,7 @@ function frame() {
   g.fillStyle = "rgba(232,221,201,0.18)";
   g.fillRect(px0, 8, px1 - px0, 3);
   g.fillStyle = "#e8c53a";
-  g.fillRect(px0, 8, (px1 - px0) * Math.max(0, Math.min(1, now / chart.duration)), 3);
+  g.fillRect(px0, 8, (px1 - px0) * Math.max(0, Math.min(1, now / songEnd)), 3);
 
   if (usingDraft) {
     g.textAlign = "center"; g.font = "bold 10px monospace";
@@ -1346,7 +1363,7 @@ function frame() {
   }
   g.textAlign = "center";
 
-  if (now > chart.duration + 1.2) { endPlay(); return; }
+  if (now > songEnd + 1.2) { endPlay(); return; }
   requestAnimationFrame(frame);
 }
 
@@ -1379,15 +1396,38 @@ if (location.search.includes("stageview")) {
   window.addEventListener("resize", () => requestAnimationFrame(drawPreview));
 }
 
-/* ---------------- calibration ---------------- */
-let calActive = false, calClicks = [], calTaps = [];
-function startCal() {
+/* ---------------- calibration ----------------
+   Tap along with a click; the typical gap between click and tap becomes the
+   timing offset for this device and these speakers or headphones. New
+   players are asked to do it once before their first song, because nothing
+   else makes as much difference to how fair the game feels.            */
+const CAL_WARMUP = 2, CAL_TAPS = 8;
+let calActive = false, calClicks = [], calTaps = [], calThen = null, calFirst = false, calRun = 0;
+function needsFirstCal() {
+  // the app plays music through its own player, so a click test here would not match it
+  if (DEMO || window.OakNative) return false;
+  try {
+    return !localStorage.getItem("oakCalDone") && localStorage.getItem("oakLatency") === null &&
+           !sessionStorage.getItem("oakCalSkipped");
+  } catch (e) { return false; }
+}
+function startCal(opts) {
   const ctx = audioCtx();
+  calFirst = !!(opts && opts.first); calThen = (opts && opts.then) || null;
   calActive = true; calClicks = []; calTaps = [];
+  const run = ++calRun;
+  $("calTitle").textContent = calFirst ? "Sound check" : "Calibrate";
+  $("calIntro").innerHTML = (calFirst
+    ? "Before your first song, tap along with the click so the notes line up on this device.<br>"
+    : "Tap along with the click.<br>") +
+    (TOUCH ? "Tap anywhere on the screen. " : "Any lane key, or click. ") + (CAL_WARMUP + CAL_TAPS) + " taps.";
+  $("btnCalDone").textContent = calFirst ? "Skip for now" : "Cancel";
   show("cal");
   $("calStatus").textContent = "listen…";
-  const interval = 0.5, start = ctx.currentTime + 0.6;
-  for (let i = 0; i < 24; i++) {
+  resetClock();
+  (function keepClock() { if (calActive && run === calRun) { sampleClock(); requestAnimationFrame(keepClock); } })();
+  const interval = 0.5, start = ctx.currentTime + 1.4, count = 36;   // give a fresh audio clock time to settle
+  for (let i = 0; i < count; i++) {
     const t = start + i * interval;
     const osc = ctx.createOscillator(), gain = ctx.createGain();
     osc.frequency.value = i % 4 === 0 ? 1200 : 800;
@@ -1397,33 +1437,53 @@ function startCal() {
     osc.start(t); osc.stop(t + 0.08);
     calClicks.push(t);
   }
-  setTimeout(() => { if (calActive) finishCal(false); }, (24 * interval + 1.5) * 1000);
+  setTimeout(() => { if (calActive && run === calRun) finishCal(false); }, (count * interval + 1.5) * 1000);
 }
-function calTap() {
+function calTap(e) {
   if (!calActive) return;
-  const now = ac.currentTime;
+  if (e && e.target && e.target.closest && e.target.closest("#btnCalDone")) return;
+  const now = audioTimeOf(e);
+  if (now < calClicks[0] - 0.25) return;                       // tapped before the first click
   let nearest = calClicks.reduce((a,b) => Math.abs(b-now) < Math.abs(a-now) ? b : a);
   calTaps.push(now - nearest);
-  $("calStatus").textContent = calTaps.length + " / 8";
-  if (calTaps.length >= 8) finishCal(true);
+  $("calStatus").textContent = calTaps.length + " / " + (CAL_WARMUP + CAL_TAPS);
+  if (calTaps.length >= CAL_WARMUP + CAL_TAPS) finishCal(true);
 }
 function finishCal(ok) {
   calActive = false;
-  if (ok) {
-    const s = [...calTaps].sort((a,b) => a-b);
-    latency = s[Math.floor(s.length/2)];
-    localStorage.setItem("oakLatency", latency.toFixed(4));
-    $("calStatus").textContent = "offset " + Math.round(latency*1000) + " ms — saved";
-    setTimeout(() => { paintSettings(); show("settings"); }, 1200);
-  } else { paintSettings(); show("settings"); }
+  const after = () => {
+    const then = calThen; calThen = null;
+    if (then) then(); else { paintSettings(); show(calFirst ? "title" : "settings"); }
+  };
+  if (!ok) {
+    if (calFirst) { try { sessionStorage.setItem("oakCalSkipped", "1"); } catch (e) {} }
+    after(); return;
+  }
+  // the first taps are the player finding the pulse: leave them out
+  const s = calTaps.slice(CAL_WARMUP).sort((a,b) => a-b);
+  const med = (s[Math.floor((s.length - 1) / 2)] + s[Math.ceil((s.length - 1) / 2)]) / 2;
+  const spread = s[s.length - 2] - s[1];                       // ignoring the two extremes
+  if (spread > 0.14) {
+    // taps were all over the place: a result from that would do more harm than good
+    $("calStatus").textContent = "a bit uneven, once more";
+    const opts = { first: calFirst, then: calThen };
+    setTimeout(() => startCal(opts), 1300);
+    return;
+  }
+  latency = med;
+  localStorage.setItem("oakLatency", latency.toFixed(4));
+  localStorage.setItem("oakCalDone", "1");
+  $("calStatus").textContent = "offset " + Math.round(latency*1000) + " ms, saved";
+  setTimeout(after, 1100);
 }
+$("btnCalDone").onclick = () => { if (calActive) finishCal(false); };
 
 /* ---------------- input ---------------- */
 document.addEventListener("keydown", e => {
   if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;  // typing initials!
   if (e.repeat) return;
   const lane = LANE_KEYS.indexOf(e.code);
-  if (calActive) { calTap(); return; }
+  if (calActive) { calTap(e); return; }
   if (lane >= 0) { e.preventDefault(); laneHeld[lane] = true; pressLane(lane, e); }
   if (e.code === "KeyP" && playing) { paused ? resumeGame() : pauseGame(); }
 });
@@ -1433,7 +1493,7 @@ document.addEventListener("keyup", e => {
   if (lane >= 0) releaseLane(lane, e);
 });
 cv.addEventListener("pointerdown", e => {
-  if (calActive) { calTap(); return; }
+  if (calActive) { calTap(e); return; }
   if (!playing) return;
   const r = cv.getBoundingClientRect();
   const scale = Math.min(r.width / W, r.height / H);
@@ -1450,7 +1510,7 @@ function pointerEnd(e) {
 }
 cv.addEventListener("pointerup", pointerEnd);
 cv.addEventListener("pointercancel", pointerEnd);
-document.getElementById("scrCal").addEventListener("pointerdown", () => calTap());
+document.getElementById("scrCal").addEventListener("pointerdown", e => calTap(e));
 
 /* ---------------- UI click blips ---------------- */
 function uiClick(primary) {
@@ -1480,7 +1540,12 @@ document.addEventListener("click", e => {
 /* ---------------- menu wiring ---------------- */
 $("btnStd").onclick = () => { difficulty = "standard"; $("btnStd").classList.add("active"); $("btnHard").classList.remove("active"); };
 $("btnHard").onclick = () => { difficulty = "hard"; $("btnHard").classList.add("active"); $("btnStd").classList.remove("active"); };
-$("btnPlay").onclick = async () => {
+$("btnPlay").onclick = () => {
+  // new players get the sound check first, then go straight into their song
+  if (needsFirstCal()) startCal({ first: true, then: () => { show("title"); beginSong(); } });
+  else beginSong();
+};
+async function beginSong() {
   const b = $("btnPlay");
   b.textContent = "Loading…";
   try {
@@ -1494,7 +1559,7 @@ $("btnPlay").onclick = async () => {
     return;
   }
   $("btnPlay").innerHTML = "&#9654; Take the stage";
-};
+}
 $("btnCal").onclick = () => startCal();
 
 /* ---------------- settings ---------------- */

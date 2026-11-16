@@ -46,7 +46,7 @@ from collections import Counter
 import numpy as np
 import librosa
 
-from chartlib import ROOT, SR, load, stem_paths
+from chartlib import ROOT, SR, load, loudness, stem_paths
 
 HOP = 512
 BAR = 16                      # slots per bar (16ths)
@@ -159,19 +159,25 @@ def classify_drums(y, times):
     return out
 
 
-def pitches_at(y, times, fmin, octaves):
-    """Strongest pitch just after each onset, as a MIDI note number. Works on
-    chords and synth patches where a monophonic tracker gives up."""
-    if not len(times):
-        return np.array([])
-    C = np.abs(librosa.cqt(y, sr=SR, hop_length=HOP, fmin=fmin, n_bins=octaves * 12, bins_per_octave=12))
-    base = librosa.hz_to_midi(fmin)
-    out = []
-    for t in times:
-        a = int((t + 0.02) * SR / HOP); b = int((t + 0.13) * SR / HOP) + 1
-        seg = C[:, a:min(b, C.shape[1])]
-        out.append(base + (int(seg.mean(axis=1).argmax()) if seg.size else 0))
-    return np.array(out)
+class PitchMap:
+    """Strongest pitch just after a given moment, as a MIDI note number. Works
+    on chords and synth patches where a monophonic tracker gives up."""
+
+    def __init__(self, y, fmin, octaves):
+        self.ok = np.abs(y).max() >= 1e-3
+        self.base = librosa.hz_to_midi(fmin)
+        self.C = np.abs(librosa.cqt(y, sr=SR, hop_length=HOP, fmin=fmin, n_bins=octaves * 12,
+                                    bins_per_octave=12)) if self.ok else None
+
+    def at(self, times):
+        out = []
+        for t in times:
+            if not self.ok:
+                out.append(60.0); continue
+            a = int((t + 0.02) * SR / HOP); b = int((t + 0.13) * SR / HOP) + 1
+            seg = self.C[:, a:min(b, self.C.shape[1])]
+            out.append(self.base + (int(seg.mean(axis=1).argmax()) if seg.size else 0))
+        return np.array(out)
 
 
 def sustain_of(rms, rms_t, t):
@@ -202,7 +208,10 @@ def build(slug):
 
     kinds = np.array(classify_drums(stems["drums"], d_t)) if len(d_t) else np.array([])
     events = []
+    loose = []           # pitched detections that missed the grid; only used to fill holes
     stats = {}
+    pitch_lead = PitchMap(lead_y, librosa.note_to_hz("C2"), 6)
+    pitch_bass = PitchMap(stems["bass"], librosa.note_to_hz("C1"), 4)
 
     def add(times, strengths, kind, midis=None, pitched=False):
         """Pitched voices are sequenced, so a detection that is not on the grid
@@ -222,6 +231,9 @@ def build(slug):
             pos, tq, resid = grid.locate(t, bias)
             on = abs(resid) <= grid.tol
             if not on and (pitched or r[i] < 0.5):
+                if pitched and abs(resid) <= 0.06:
+                    loose.append(dict(t=float(t), pos=pos, tq=tq, on=True, s=float(r[i]) * 0.6, kind=kind,
+                                      midi=float(midis[i]), rep=False))
                 continue
             kept += 1
             events.append(dict(t=float(t), pos=pos if on else (t - grid.off(t)) / beat, tq=tq if on else float(t),
@@ -257,8 +269,8 @@ def build(slug):
             m = kinds == kd
             add(d_t[m], d_s[m], kd)
         drum_src = "band guess"
-    add(l_t, l_s, "lead", pitches_at(lead_y, l_t, librosa.note_to_hz("C2"), 6), pitched=True)
-    add(b_t, b_s, "bass", pitches_at(stems["bass"], b_t, librosa.note_to_hz("C1"), 4), pitched=True)
+    add(l_t, l_s, "lead", pitch_lead.at(l_t), pitched=True)
+    add(b_t, b_s, "bass", pitch_bass.at(b_t), pitched=True)
 
     # one event per grid position per kind
     uniq = {}
@@ -379,6 +391,183 @@ def build(slug):
                 voice[b] = win
         prev = win
 
+    # ------------------------------------------------------------------
+    # No holes. After the main pass, any stretch of 2 s or more with nothing
+    # to play while the song is audible gets filled, trying the most
+    # trustworthy evidence first and only falling back when a hole remains:
+    #   1. notes on the grid that the main pass passed over (weak, or not the
+    #      block's chosen instrument)
+    #   2. pitched detections that sat just off the grid, pulled onto it
+    #   3. a direct test of every grid position in the loudest stem: does the
+    #      sound step up here?
+    #   4. held notes for sustained sound with no clear attacks, one per bar
+    #   5. a tile on each beat, if all else fails
+    # Each hole is filled from one instrument family, the one loudest there.
+    GAP_MIN = 2.0
+    AUDIBLE = 0.08                # fraction of the song's reference loudness
+    FAM = {"kick": "drums", "snare": "drums", "tom": "drums", "hat": "drums", "lead": "lead", "bass": "bass"}
+    for e in loose:
+        e["bar"] = int(np.floor((e["pos"] - beat0) / BB))
+    mix_t, mix_r, mix_ref, _ = loudness(slug)
+    k_s = max(1, int(0.4 * SR / 2048))
+    mix_s = np.convolve(mix_r, np.ones(k_s) / k_s, mode="same")
+    stem_r = {"lead": lead_rms, "bass": bass_rms,
+              "drums": librosa.feature.rms(y=stems["drums"], hop_length=HOP)[0]}
+    stem_ref = {k: np.percentile(v, 90) + 1e-9 for k, v in stem_r.items()}
+    stem_y = {"lead": lead_y, "bass": stems["bass"], "drums": stems["drums"]}
+    act_cache = {}
+
+    def slot_scores(fam, a, b, step):
+        """How sharply the stem's sound steps up at each grid position in [a, b]."""
+        if fam not in act_cache:
+            env = librosa.onset.onset_strength(y=stem_y[fam], sr=SR, hop_length=256)
+            act_cache[fam] = (env, librosa.times_like(env, sr=SR, hop_length=256), np.percentile(env, 90))
+        env, et, p90 = act_cache[fam]
+        out = []
+        pos = np.ceil(((a - grid.off(a)) / beat) / step) * step
+        while True:
+            t = grid.off(a) + pos * beat
+            if t >= b:
+                break
+            w = (et >= t - 0.02) & (et <= t + 0.035); m = (et >= t + slot * 0.35) & (et <= t + slot * 0.7)
+            if w.any():
+                out.append((float(pos), float(t), float(env[w].max() - (np.median(env[m]) if m.any() else 0)) / p90))
+            pos += step
+        return out
+
+    def hold_for(e, nxt):
+        """Length of the hold a pitched tile earns, 0 for a tap."""
+        if e.get("force_len"):
+            return e["force_len"]
+        if e["voice"] not in ("lead", "bass"):
+            return 0.0
+        gap = nxt - e["tq"]
+        if gap < max(6 * slot, 0.7):
+            return 0.0
+        sus = sustain_of(lead_rms if e["voice"] == "lead" else bass_rms, rms_t, e["t"])
+        ln = np.floor(min(sus, gap - 2 * slot, 32 * slot) / slot) * slot
+        return float(ln) if ln >= 4 * slot else 0.0
+
+    def audible_holes(seq):
+        """(start, end) of every stretch with nothing to play while the song is audible."""
+        seq = sorted(seq, key=lambda e: e["tq"])
+        raw, reach = [], 0.0
+        for i, e in enumerate(seq):
+            if e["tq"] - reach >= GAP_MIN:
+                raw.append((reach, e["tq"]))
+            nxt = seq[i + 1]["tq"] if i + 1 < len(seq) else duration
+            reach = max(reach, e["tq"] + hold_for(e, nxt))
+        if duration - reach >= GAP_MIN:
+            raw.append((reach, duration))
+        out = []
+        for a, b in raw:
+            m = (mix_t >= a) & (mix_t <= b)
+            on = mix_s[m] >= AUDIBLE * mix_ref
+            if not on.any():
+                continue
+            tt = mix_t[m]
+            first, last = int(np.argmax(on)), int(len(on) - 1 - np.argmax(on[::-1]))
+            # trim silence off both ends; short breaths inside still count as the song playing
+            if tt[last] - tt[first] >= GAP_MIN * 0.9 and on[first:last + 1].mean() >= 0.5:
+                out.append((float(max(a, tt[first] - 0.05)), float(min(b, tt[last] + 0.05))))
+        return out
+
+    def fam_order(a, b):
+        m = (rms_t >= a) & (rms_t <= b)
+        lv = {k: float(np.median(v[:len(rms_t)][m]) / stem_ref[k]) if m.any() else 0 for k, v in stem_r.items()}
+        return [k for k in sorted(lv, key=lambda k: -lv[k]) if lv[k] >= 0.05], lv
+
+    def fill_gaps(kept, diff, min_space):
+        log = Counter()
+        allowed = ("kick", "snare", "tom", "lead", "bass") + (("hat",) if diff == "hard" else ())
+
+        def free(t, extra=()):
+            return all(abs(t - k["tq"]) >= min_space * 0.97 for k in kept) and \
+                   all(abs(t - x) >= min_space * 0.97 for x in extra)
+
+        def put(cands, a, b, tier):
+            n = 0
+            for e in sorted(cands, key=lambda e: -e["w"]):
+                if a < e["tq"] < b and free(e["tq"]):
+                    kept.append(e); n += 1
+            log[tier] += n
+            return n
+
+        for tier in (1, 2, 3, 4, 5):
+            holes = audible_holes(kept)
+            if not holes:
+                break
+            for a, b in holes:
+                fams, lv = fam_order(a, b)
+                lo, hi = (a + min_space if a > 0.05 else a), b - min_space
+                if tier == 1:
+                    for fam in fams or ["drums", "lead", "bass"]:
+                        c = [dict(e, voice=fam, w=e["s"] + (0.35 if e["pos"] % 1.0 < 1e-6 else 0))
+                             for e in events if lo < e["tq"] < hi and e["kind"] in allowed and FAM[e["kind"]] == fam and e["s"] >= 0.05]
+                        if len(c) >= max(2, (b - a) / 2.5) and put(c, lo, hi, 1):
+                            break
+                elif tier == 2:
+                    for fam in [f for f in fams if f != "drums"]:
+                        c = [dict(e, voice=fam, w=e["s"]) for e in loose if lo < e["tq"] < hi and e["kind"] == fam and e["s"] >= 0.12]
+                        if c and put(c, lo, hi, 2):
+                            break
+                elif tier == 3:
+                    for fam in fams:
+                        sc = slot_scores(fam, lo, hi, 0.5 if diff == "standard" else 0.25)
+                        if not sc:
+                            continue
+                        vals = np.array([v for _, _, v in sc])
+                        thr = max(0.3, float(np.median(vals) + 1.5 * np.median(np.abs(vals - np.median(vals)))))
+                        pm = pitch_lead if fam != "bass" else pitch_bass
+                        c = []
+                        for pos, t, v in sc:
+                            if v >= thr:
+                                c.append(dict(t=t, pos=pos, tq=t, on=True, s=min(1.0, v / 2), w=v, rep=False,
+                                              kind="kick" if fam == "drums" else fam, voice=fam,
+                                              midi=float(pm.at([t])[0]), bar=int(np.floor((pos - beat0) / BB))))
+                        if c and put(c, lo, hi, 3):
+                            break
+                elif tier == 4:
+                    fam = next((f for f in fams if f != "drums"), None)
+                    if fam is None:
+                        continue
+                    pm = pitch_lead if fam == "lead" else pitch_bass
+                    # one held note per bar, starting on the bar line (or the first beat inside the hole)
+                    pos = np.ceil((lo + 0.05 - grid.off(lo)) / beat)
+                    n = 0
+                    while True:
+                        t = grid.off(lo) + pos * beat
+                        nxt_bar = (np.floor((pos - beat0) / BB) + 1) * BB + beat0
+                        end = min(grid.off(lo) + nxt_bar * beat, hi)
+                        ln = np.floor((end - t - 2 * slot) / slot) * slot
+                        if t >= hi - 4 * slot:
+                            break
+                        if ln >= 4 * slot and free(t):
+                            kept.append(dict(t=float(t), pos=float(pos), tq=float(t), on=True, s=0.3, w=0, rep=False,
+                                             kind=fam, voice=fam, midi=float(pm.at([t + 0.1])[0]), force_len=round(float(ln), 3),
+                                             bar=int(np.floor((pos - beat0) / BB))))
+                            n += 1
+                        pos = nxt_bar
+                    log[4] += n
+                else:
+                    step = 1 if beat >= 0.4 else 2
+                    pos = np.ceil(((lo - grid.off(lo)) / beat) / step) * step
+                    n = 0
+                    while True:
+                        t = grid.off(lo) + pos * beat
+                        if t >= hi:
+                            break
+                        if free(t):
+                            kept.append(dict(t=float(t), pos=float(pos), tq=float(t), on=True, s=0.3, w=0, rep=False, kind="kick",
+                                             voice="drums", midi=None, bar=int(np.floor((pos - beat0) / BB))))
+                            n += 1
+                        pos += step
+                    log[5] += n
+            kept.sort(key=lambda e: e["tq"])
+        log["left"] = len(audible_holes(kept))
+        return kept, log
+
+    filled = {}
     charts = {}
     for diff in ("standard", "hard"):
         min_space = 0.18 if diff == "standard" else 0.09
@@ -415,6 +604,8 @@ def build(slug):
                     continue
             kept.append(e)
         kept.sort(key=lambda e: e["tq"])
+        kept, fill_log = fill_gaps(kept, diff, min_space)
+        filled[diff] = fill_log
 
         # lanes. Drums are fixed; pitched voices are ranked within each phrase
         # (a run of up to 4 bars on the same voice)
@@ -455,15 +646,9 @@ def build(slug):
         notes = []
         for idx, e in enumerate(kept):
             n = {"t": round(e["tq"], 3), "lane": e["lane"]}
-            if e["voice"] in ("lead", "bass"):
-                nxt = kept[idx + 1]["tq"] if idx + 1 < len(kept) else duration
-                gap = nxt - e["tq"]
-                if gap >= max(6 * slot, 0.7):
-                    sus = sustain_of(lead_rms if e["voice"] == "lead" else bass_rms, rms_t, e["t"])
-                    ln = min(sus, gap - 2 * slot, 32 * slot)
-                    ln = np.floor(ln / slot) * slot
-                    if ln >= 4 * slot:
-                        n["len"] = round(float(ln), 3)
+            ln = hold_for(e, kept[idx + 1]["tq"] if idx + 1 < len(kept) else duration)
+            if ln:
+                n["len"] = round(float(ln), 3)
             notes.append(n)
             # big hits are doubles (hard): the strongest few accents take two lanes
             paired = any(k is not e and abs(k["tq"] - e["tq"]) < 1e-6 for k in kept[max(0, idx - 2): idx + 3])
@@ -507,6 +692,9 @@ def build(slug):
         ns = chart["notes"]
         lanes = Counter(n["lane"] for n in ns)
         offg = sum(1 for e in kept if not e["on"])
+        fl = filled[diff]
+        print(f"           hole filling: {fl[1]} passed-over notes, {fl[2]} pulled onto the grid, {fl[3]} from the grid test, "
+              f"{fl[4]} held notes, {fl[5]} beat tiles | holes left: {fl['left']}")
         print(f"  {diff:8s} {len(ns):4d} tiles ({len(ns) / duration:.1f}/s) | lanes % "
               f"{[round(100 * lanes.get(i, 0) / max(len(ns), 1)) for i in range(4)]} | holds {sum(1 for n in ns if n.get('len'))} | "
               f"own-time drum hits {offg} | instrument changes {sw}")

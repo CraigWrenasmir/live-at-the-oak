@@ -61,6 +61,7 @@ fitted beat grid, and uses fixed lane rules. Published charts are not touched.
     .venv-ml/bin/python tools/analyse_beats.py         # once: bar length and downbeats (Beat This!)
     .venv-ml/bin/python tools/analyse_drums.py         # once: kick/snare/hat/tom/cymbal (ADTOF, non-commercial weights)
     .venv/bin/python tools/make_chart_v6.py            # all songs
+    .venv/bin/python tools/find_gaps.py --drafts       # any stretch with nothing to play while the song is audible
     .venv/bin/python tools/review_chart.py             # measure published charts
     .venv/bin/python tools/review_chart.py --drafts    # measure the drafts
     .venv/bin/python tools/render_audit.py mabon 75 30 # song + chart as clicks (drafts; --base for published)
