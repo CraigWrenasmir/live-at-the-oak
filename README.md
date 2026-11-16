@@ -58,6 +58,7 @@ with `/?draft`). It charts one instrument at a time (the lead line when there
 is one, otherwise the drum groove), puts sequenced notes exactly on the song's
 fitted beat grid, and uses fixed lane rules. Published charts are not touched.
 
+    .venv-ml/bin/python tools/analyse_beats.py         # once: bar length and downbeats (Beat This!)
     .venv/bin/python tools/make_chart_v6.py            # all songs
     .venv/bin/python tools/review_chart.py             # measure published charts
     .venv/bin/python tools/review_chart.py --drafts    # measure the drafts
@@ -66,3 +67,8 @@ fitted beat grid, and uses fixed lane rules. Published charts are not touched.
 In the game, add `?ticks` to hear a click on every tile, e.g.
 `/?demo=mabon&at=75&draft&ticks` (bot plays the draft, clicks on) or
 `/?draft&ticks` to play it yourself.
+
+`.venv-ml` is a second Python 3.11 environment (`uv venv --python 3.11 .venv-ml`,
+then `uv pip install torch torchaudio librosa beat_this`) used only for
+`analyse_beats.py`. Its output in `analysis/` tells v6 the bar length (Spinet
+Destroiet is in three; Rdst Gm is felt in half-time). v6 still runs without it.

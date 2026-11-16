@@ -242,24 +242,40 @@ def build(slug):
             uniq[key] = e
     events = sorted(uniq.values(), key=lambda e: e["tq"])
 
+    # Bar length and where bars start. Beat This! (tools/analyse_beats.py)
+    # hears the beat the way a listener does: it knows a song in three, and
+    # one felt at half the sequencer tempo. Without it, assume 4 and let the
+    # kick and snare vote for beat 1.
+    BB = 4
+    beat0 = None
+    bt_file = ROOT / "analysis" / f"{slug}.beats.json"
+    if bt_file.exists():
+        bt = json.loads(bt_file.read_text())
+        if len(bt["downbeats"]) > 8 and len(bt["beats"]) > 16:
+            felt = float(np.median(np.diff(bt["beats"])))
+            per_bar = int(round(np.median(np.diff(bt["downbeats"])) / felt))
+            ratio = 2 if felt / beat > 1.5 else 1                 # half-time feel
+            if per_bar in (3, 4):
+                BB = per_bar * ratio
+                votes = Counter(int(round(grid.locate(t)[0])) % BB for t in bt["downbeats"])
+                beat0 = votes.most_common(1)[0][0]
+    if beat0 is None:
+        score = np.zeros(BB)
+        for e in events:
+            if e["on"] and abs(e["pos"] - round(e["pos"])) < 1e-6:
+                b = int(round(e["pos"]))
+                if e["kind"] == "kick":
+                    score[b % BB] += 1 + e["s"]
+                if e["kind"] == "snare":
+                    score[(b - 1) % BB] += 0.5; score[(b - 3) % BB] += 0.5
+        beat0 = int(score.argmax()) if score.any() else 0
+    for e in events:
+        e["bar"] = int(np.floor((e["pos"] - beat0) / BB))
     # loops repeat: a note that also appears 1, 2 or 4 bars away is confirmed
     have = set((e["kind"], round(e["pos"] * 12)) for e in events if e["on"])
     for e in events:
         p = round(e["pos"] * 12)
-        e["rep"] = e["on"] and any((e["kind"], p + d * 48) in have for d in (-4, -2, -1, 1, 2, 4))
-
-    # where does the bar start? kicks favour beat 1, snares beats 2 and 4
-    score = np.zeros(4)
-    for e in events:
-        if e["on"] and abs(e["pos"] - round(e["pos"])) < 1e-6:
-            b = int(round(e["pos"]))
-            if e["kind"] == "kick":
-                score[b % 4] += 1 + e["s"]
-            if e["kind"] == "snare":
-                score[(b - 1) % 4] += 0.5; score[(b - 3) % 4] += 0.5
-    beat0 = int(score.argmax()) if score.any() else 0
-    for e in events:
-        e["bar"] = int(np.floor((e["pos"] - beat0) / 4))
+        e["rep"] = e["on"] and any((e["kind"], p + d * BB * 12) in have for d in (-4, -2, -1, 1, 2, 4))
     n_bars = max((e["bar"] for e in events), default=0) + 1
 
     def bar_levels(y):
@@ -267,7 +283,7 @@ def build(slug):
         rt = librosa.times_like(r, sr=SR, hop_length=HOP)
         lv = np.zeros(n_bars)
         for b in range(n_bars):
-            t0 = grid.off0 + (beat0 + 4 * b) * beat; m = (rt >= t0) & (rt < t0 + 4 * beat)
+            t0 = grid.off0 + (beat0 + BB * b) * beat; m = (rt >= t0) & (rt < t0 + BB * beat)
             lv[b] = r[m].mean() if m.any() else 0
         ref = np.percentile(lv[lv > 0], 90) if (lv > 0).any() else 1
         return lv / max(ref, 1e-9), r, rt
@@ -284,12 +300,28 @@ def build(slug):
         if e["bar"] >= 0 and solid(e):
             by_bar.setdefault(e["bar"], []).append(e)
 
+    # Is there a clear riff? Compare each bar's pattern of pitched notes with
+    # the bars either side. A sequenced riff repeats; stray detections do not.
+    def riff(kind):
+        pats = [frozenset(round((e["pos"] - beat0 - BB * b) * 12) for e in by_bar.get(b, []) if e["kind"] == kind)
+                for b in range(n_bars)]
+        out = np.zeros(n_bars)
+        for b in range(n_bars):
+            sims = []
+            for o in (b - 2, b - 1, b + 1, b + 2):
+                if 0 <= o < n_bars and (pats[b] or pats[o]):
+                    sims.append(len(pats[b] & pats[o]) / len(pats[b] | pats[o]))
+            out[b] = max(sims) if sims else 0
+        return out
+    riff_lead, riff_bass = riff("lead"), riff("bass")
+    RIFF_MIN = 0.45
+
     voice = []
     for b in range(n_bars):
         evs = by_bar.get(b, [])
-        n_lead = sum(1 for e in evs if e["kind"] == "lead")
+        n_lead = sum(1 for e in evs if e["kind"] == "lead") if riff_lead[b] >= RIFF_MIN else 0
         n_drum = sum(1 for e in evs if e["kind"] in ("kick", "snare"))
-        n_bass = sum(1 for e in evs if e["kind"] == "bass")
+        n_bass = sum(1 for e in evs if e["kind"] == "bass") if riff_bass[b] >= RIFF_MIN else 0
         if n_lead >= 3 and L_lead[b] >= 0.3:
             voice.append("lead")
         elif n_drum >= 2 and L_drum[b] >= 0.2:
@@ -300,6 +332,10 @@ def build(slug):
             voice.append("lead")
         elif n_drum >= 1:
             voice.append("drums")
+        elif sum(1 for e in evs if e["kind"] == "lead") >= 2 and L_lead[b] >= 0.3:
+            voice.append("lead")          # no drums and no clear riff, but something is playing: follow it
+        elif sum(1 for e in evs if e["kind"] == "bass") >= 2 and L_bass[b] >= 0.3:
+            voice.append("bass")
         else:
             voice.append(None)
     # loop-based music changes in four-bar blocks, so the instrument you play
@@ -330,6 +366,10 @@ def build(slug):
             for e in by_bar.get(b, []):
                 if e["kind"] in kset:
                     f = e["pos"] % 1.0
+                    # standard keeps the drum part to its backbone: hits on the
+                    # beat, plus off-beat hits only when they are clearly accented
+                    if diff == "standard" and v == "drums" and f > 1e-6 and e["s"] < 0.55:
+                        continue
                     w = (e["s"] + (0.5 if e["kind"] in ("kick", "snare") else 0) + (0.2 if e["rep"] else 0)
                          + (0.35 if f < 1e-6 else 0.2 if abs(f - 0.5) < 1e-6 else 0))
                     cands.append(dict(e, voice=v, w=w))
@@ -350,7 +390,7 @@ def build(slug):
         # the right hand plays off the beat (fills, hats) is lane 3
         def drum_lane(e):
             if e["kind"] == "kick":
-                return int(np.floor(e["pos"] - beat0)) % 2
+                return int(np.floor((e["pos"] - beat0) / (2 if BB == 8 else 1))) % 2
             if e["kind"] == "snare":
                 return 2 if e["pos"] % 1.0 < 1e-6 else 3
             return 3
@@ -414,14 +454,16 @@ def build(slug):
 
     vc = Counter(v or "rest" for v in voice)
     print(f"\n{slug}: bpm {grid.bpm:.3f} (grid fit {grid.R:.2f}, phase wander {grid.drift_ms:.0f} ms"
-          f"{', uses triplets' if grid.triplets else ''}), {n_bars} bars")
+          f"{', uses triplets' if grid.triplets else ''}), {n_bars} bars of {BB} beats"
+          f"{' (half-time feel)' if BB == 8 else ''}{'' if bt_file.exists() else ' [no Beat This! data]'}")
+    print(f"  clear-riff bars: lead {100 * (riff_lead >= RIFF_MIN).mean():.0f}%, bass {100 * (riff_bass >= RIFF_MIN).mean():.0f}%")
     print("  detections kept (on the grid): " + ", ".join(f"{k} {b}/{a}" for k, (a, b) in stats.items()))
     print("  you play: " + ", ".join(f"{k} {100 * v // n_bars}%" for k, v in vc.most_common()))
     sw = sum(1 for a, b in zip(voice, voice[1:]) if a != b)
     runs, a = [], 0
     for b in range(1, n_bars + 1):
         if b == n_bars or voice[b] != voice[a]:
-            t0 = grid.off0 + (beat0 + 4 * a) * beat
+            t0 = grid.off0 + (beat0 + BB * a) * beat
             runs.append(f"{int(t0 // 60)}:{int(t0 % 60):02d} {voice[a] or 'rest'} x{b - a}")
             a = b
     print("  timeline (start, instrument, bars): " + " | ".join(runs))

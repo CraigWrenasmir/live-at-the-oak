@@ -7,3 +7,6 @@ promo/recordings/
 charts/drafts/
 stems/
 promo/audits/
+.venv-ml/
+analysis/
+.mt3_checkpoints/
