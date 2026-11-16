@@ -1889,7 +1889,7 @@ shadow.rotation.x = -Math.PI / 2; shadow.position.set(0, 0.04, 0.03); scene.add(
 
 const loader = new GLTFLoader();
 const HEAD_PARTS = ["Head", "Face", "CapCrown", "CapBrim", "CapButton", "CapApple", "CapLeaf"];
-const rig = { slide: [], tap: [], mouth: null, foot: null };
+const rig = { armL: null, armR: null, mouth: null, foot: null };
 let flashPower = 0;
 
 function pivotAt(obj, point) {           // re-root a part on a pivot so it can turn or scale in place
@@ -1915,13 +1915,23 @@ Promise.all([
   const parts = [];
   wren.scene.traverse(o => { if (HEAD_PARTS.includes(o.name)) parts.push(o); });
   parts.forEach(p => headPivot.attach(p));
-  // left hand rides the Otamatone's neck; the arm follows it part of the way
-  for (const [n, wgt] of [["HandL", 1], ["ThumbL", 1], ["ForearmL", 0.55], ["UpperArmL", 0.18]]) {
-    if (byName[n]) rig.slide.push({ o: byName[n], base: byName[n].position.clone(), wgt });
+  // arms are jointed in Blender: each part's origin is its joint, parented
+  // shoulder > elbow > wrist. Left hand rides the Otamatone's neck (solved
+  // each frame as a two-bone reach); right hand works the laptop.
+  const upL = byName.UpperArmL, foL = byName.ForearmL, haL = byName.HandL;
+  if (upL && foL && haL && foL.parent === upL && haL.parent === foL) {
+    const S = upL.position.clone(), E = S.clone().add(foL.position), Wr = E.clone().add(haL.position);
+    rig.armL = { up: upL, fore: foL, hand: haL, S, E0: E, W0: Wr,
+      l1: E.distanceTo(S), l2: Wr.distanceTo(E),
+      d1: E.clone().sub(S).normalize(), d2: Wr.clone().sub(E).normalize() };
   }
-  // right hand works the laptop
-  for (const [n, wgt] of [["HandR", 1], ["ForearmR", 0.6]]) {
-    if (byName[n]) rig.tap.push({ o: byName[n], base: byName[n].position.clone(), wgt });
+  const foR = byName.ForearmR;
+  if (foR && byName.HandR && byName.HandR.parent === foR) {
+    const d = byName.HandR.position.clone().normalize();
+    const axis = new THREE.Vector3().crossVectors(d, new THREE.Vector3(0, 1, 0)).normalize();
+    // pick the turn direction that lifts the wrist
+    const lifted = d.clone().applyAxisAngle(axis, 0.1);
+    rig.armR = { fore: foR, axis, sign: lifted.y > d.y ? 1 : -1 };
   }
   if (byName.OtamaMouth) {
     const c = new THREE.Box3().setFromObject(byName.OtamaMouth).getCenter(new THREE.Vector3());
@@ -1938,8 +1948,11 @@ Promise.all([
 });
 
 /* ---------------- per-frame ---------------- */
-const NECK_DIR = new THREE.Vector3(-0.31, -0.95, 0.05).normalize();
-const LANE_SLIDE = [0.15, 0.1, 0.05, 0.0];       // low lanes = low notes = further down the neck
+const NECK_DIR = new THREE.Vector3(-0.329, -0.944, 0).normalize();   // down the Otamatone's stem
+const LANE_SLIDE = [0.16, 0.09, 0.03, -0.04];    // low lanes = low notes = further down the neck
+const ikT = new THREE.Vector3(), ikAx = new THREE.Vector3(), ikPole = new THREE.Vector3(),
+      ikE = new THREE.Vector3(), ikV = new THREE.Vector3(),
+      ikQ1 = new THREE.Quaternion(), ikQ2 = new THREE.Quaternion();
 let slideNow = 0.05, slideTo = 0.05, tapR = 0, mouthOpen = 0;
 let eSm = 0.25, loSm = 0, comboSm = 0, missDip = 0, lastT = performance.now();
 const festCol = new THREE.Color();
@@ -1992,10 +2005,26 @@ function tick() {
   headPivot.rotation.x = beat * (0.1 + 0.1 * eSm);                        // nod lands on each beat
   headPivot.rotation.z = Math.sin(phase * Math.PI * 0.5) * 0.05;
   slideNow += (slideTo - slideNow) * (1 - Math.exp(-dt * 16));
-  for (const s of rig.slide) s.o.position.copy(s.base).addScaledVector(NECK_DIR, slideNow * s.wgt);
+  if (rig.armL) {
+    const a = rig.armL;
+    ikT.copy(a.W0).addScaledVector(NECK_DIR, slideNow);            // where the wrist should be
+    ikAx.copy(ikT).sub(a.S);
+    const d = Math.min(ikAx.length(), a.l1 + a.l2 - 0.002);
+    ikAx.normalize();
+    const along = (a.l1 * a.l1 - a.l2 * a.l2 + d * d) / (2 * d);
+    const out = Math.sqrt(Math.max(0, a.l1 * a.l1 - along * along));
+    ikPole.copy(a.E0).sub(a.S); ikPole.addScaledVector(ikAx, -ikPole.dot(ikAx)).normalize();   // elbow keeps its side
+    ikE.copy(a.S).addScaledVector(ikAx, along).addScaledVector(ikPole, out);
+    ikQ1.setFromUnitVectors(a.d1, ikV.copy(ikE).sub(a.S).normalize());
+    ikT.copy(a.S).addScaledVector(ikAx, d);
+    ikQ2.setFromUnitVectors(a.d2, ikV.copy(ikT).sub(ikE).normalize());
+    a.up.quaternion.copy(ikQ1);
+    a.fore.quaternion.copy(ikQ1).invert().multiply(ikQ2);
+    a.hand.quaternion.copy(ikQ2).invert();                         // the fist stays square to the stem
+  }
   tapR *= Math.exp(-dt * 11); mouthOpen *= Math.exp(-dt * 7);
-  for (const s of rig.tap) s.o.position.set(s.base.x, s.base.y + (0.035 * tapR - 0.012) * s.wgt, s.base.z);
-  if (rig.mouth) rig.mouth.scale.set(1 + 0.25 * mouthOpen, 1 + 1.3 * mouthOpen, 1 + 0.3 * mouthOpen);
+  if (rig.armR) rig.armR.fore.quaternion.setFromAxisAngle(rig.armR.axis, rig.armR.sign * (0.16 * tapR - 0.03));
+  if (rig.mouth) rig.mouth.scale.set(1 + 0.15 * mouthOpen, 1 + 1.7 * mouthOpen, 1);
   if (rig.foot) rig.foot.rotation.x = -0.3 * Math.pow(Math.max(0, -Math.cos(phase * 2 * Math.PI)), 2);
 
   // cans: a slow idle sweep, a hard punch on their lane's hits
