@@ -38,3 +38,15 @@ once per device — the offset is stored in localStorage.
 4. Retro post shader (dither, chromatic aberration, VHS glitch banner)
 5. Menus / full set list, star power, hold notes
 6. Capacitor/Expo wrap → TestFlight → App Store
+
+## Stage lights follow the song
+
+`tools/make_energy.py` reads each mp3 and writes `charts/energy/<slug>.json`
+(overall loudness and low-end punch, four samples a second). The game uses
+these to drive the room: house lights, beams, festoons, PA woofers, crowd.
+Charts are not touched, so max scores and the leaderboard are unaffected.
+
+    .venv/bin/python tools/make_energy.py            # every song
+    .venv/bin/python tools/make_energy.py mabon      # one song
+
+Re-run it only if a song's audio file changes.

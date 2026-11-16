@@ -83,6 +83,10 @@
     text-align:center; text-transform:uppercase; background:#1a0f11; color:#e8c53a;
     border:2px solid #6a4046; padding:8px 4px; }
   #lbInitials:focus { border-color:#e8c53a; outline:none; }
+  button.opt { display:flex; justify-content:space-between; align-items:center; gap:12px;
+    text-align:left; font-size:13px; letter-spacing:0.5px; padding:10px 12px; }
+  button.opt b { color:#e8c53a; font-weight:normal; white-space:nowrap; }
+  .badges { color:#7ee787; font-size:13px; letter-spacing:1.5px; }
 </style>
 </head>
 <body>
@@ -106,7 +110,7 @@
     <button id="btnPlay" class="primary">&#9654; Take the stage</button>
     <div class="row">
       <button id="btnScores">High scores</button>
-      <button id="btnCal">Calibrate</button>
+      <button id="btnSettings">Settings</button>
     </div>
     <div id="hint">Keys <kbd>D</kbd><kbd>F</kbd><kbd>J</kbd><kbd>K</kbd> or tap the four lanes.<br>
       <kbd>P</kbd> pauses.</div>
@@ -127,6 +131,22 @@
   </div>
 </div>
 
+<!-- SETTINGS -->
+<div id="scrSettings" class="screen hidden">
+  <h1>Settings</h1>
+  <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+    <button id="setSpeed" class="opt"><span>Note speed</span><b></b></button>
+    <button id="setDuck" class="opt"><span>Misses muffle the band</span><b></b></button>
+    <button id="setSync" class="opt"><span>Auto timing</span><b></b></button>
+    <button id="setCalm" class="opt"><span>Reduce flashing</span><b></b></button>
+    <div class="sub" id="setNote" style="min-height:2.6em;line-height:1.5"></div>
+    <div class="row">
+      <button id="btnCal">Calibrate</button>
+      <button id="btnSettingsBack" class="primary">Done</button>
+    </div>
+  </div>
+</div>
+
 <!-- CALIBRATION -->
 <div id="scrCal" class="screen hidden">
   <h1>Calibrate</h1>
@@ -144,6 +164,8 @@
     <div class="big" id="resScore">0</div>
     <div class="judgeCounts" id="resCounts"></div>
     <div class="sub" id="resAcc"></div>
+    <div class="badges hidden" id="resBadges"></div>
+    <div class="sub" id="resTiming"></div>
     <div style="width:100%">
       <div class="sub" style="margin-bottom:6px">HIGH SCORES</div>
       <ol class="board" id="lbList"><li>loading&hellip;</li></ol>
@@ -188,7 +210,18 @@ const LANE_KEYS = ["KeyD", "KeyF", "KeyJ", "KeyK"];
 const KEY_LABELS = ["D", "F", "J", "K"];
 const WINDOWS = { perfect: 0.045, great: 0.090, ok: 0.130 };  // seconds
 const POINTS = { perfect: 100, great: 60, ok: 30 };
-const LOOKAHEAD = 1.6;      // seconds of highway visible
+// player settings, kept between visits
+const SETTINGS = Object.assign({
+  speed: 1,           // index into SPEEDS
+  autoSync: true,     // ease the timing offset toward how this player taps
+  duck: true,         // a miss muffles the band until the next hit
+  calm: window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches,
+}, JSON.parse(localStorage.getItem("oakSettings") || "{}"));
+window.OakSettings = SETTINGS;
+const SPEEDS = [{ name: "Relaxed", look: 2.1 }, { name: "Normal", look: 1.6 },
+                { name: "Fast", look: 1.25 }, { name: "Faster", look: 1.0 }];
+let LOOKAHEAD = (SPEEDS[SETTINGS.speed] || SPEEDS[1]).look;   // seconds of highway visible
+const TOUCH = navigator.maxTouchPoints > 0 && !matchMedia("(hover: hover)").matches;
 const LEAD_IN = 2.2;        // silence before the song starts
 // Global audio delay vs the note clock. Craig measured ~0.15s by frame-
 // aligning capture video: audio ran ahead of the tiles. Tune via ?ao=0.12
@@ -248,7 +281,9 @@ let latency = parseFloat(localStorage.getItem("oakLatency") || "0");
 let notes = [];
 let nowPlaying = "", nowPlayingDiff = "";
 let laneFlash = [0,0,0,0];
-const fx = { echoes: [], ambient: [], lastBeat: -1 };   // hit echoes + combo particles
+const fx = { echoes: [], ambient: [], shards: [], ghosts: [], banner: null,
+             comboPop: -9, lastBeat: -1 };   // hit echoes, particles, banners
+let energy = null;                // optional per-song energy curve for the lights
 let laneHeld = [false,false,false,false];
 const pointerLanes = new Map();   // pointerId -> lane, for touch holds
 let judgements = [];
@@ -257,7 +292,7 @@ let counts = { perfect:0, great:0, ok:0, miss:0 };
 
 const $ = id => document.getElementById(id);
 const screens = { title:$("scrTitle"), cal:$("scrCal"), results:$("scrResults"),
-                  pause:$("scrPause"), scores:$("scrScores") };
+                  pause:$("scrPause"), scores:$("scrScores"), settings:$("scrSettings") };
 function show(name) { for (const k in screens) screens[k].classList.toggle("hidden", k !== name); }
 function hideAll() { for (const k in screens) screens[k].classList.add("hidden"); }
 
@@ -295,6 +330,9 @@ async function loadSong(song, diff, onProgress) {
   }
   usingDraft = !chartPath;
   if (chartPath) chart = await (await fetch(chartPath)).json();
+  chart.notes.sort((a, b) => a.t - b.t);
+  energy = await fetch(`charts/energy/${song.slug}.json`)
+    .then(r => r.ok ? r.json() : null).catch(() => null);
   if (window.OakNative && window.OakNative.song) {
     window.OakNative.song({ cmd: "load", slug: song.slug });
     songBuffer = null;               // music lives on the native side
@@ -407,7 +445,13 @@ function startPlay() {
   const ctx = audioCtx();
   try { source && source.stop(); } catch(e) {}   // kill any prior run (restart!)
   notes = chart.notes.map(n => ({ t:n.t, lane:n.lane, len:n.len || 0, state:"pending" }));
-  fx.echoes = []; fx.ambient = []; fx.lastBeat = -1;
+  fx.echoes = []; fx.ambient = []; fx.shards = []; fx.ghosts = []; fx.banner = null;
+  fx.comboPop = -9; fx.lastBeat = -1;
+  noteHead = 0; lastNow = -LEAD_IN;
+  laneHit = [-9, -9, -9, -9]; laneStray = [-9, -9, -9, -9]; laneFlash = [-9, -9, -9, -9];
+  sync.errs.length = 0; sync.sum = 0; sync.n = 0;
+  resetClock(); unduckMusic(true);
+  LOOKAHEAD = (SPEEDS[SETTINGS.speed] || SPEEDS[1]).look;
   score = 0; combo = 0; maxCombo = 0;
   counts = { perfect:0, great:0, ok:0, miss:0 };
   judgements = [];
@@ -419,7 +463,7 @@ function startPlay() {
   } else {
     source = ctx.createBufferSource();
     source.buffer = songBuffer;
-    source.connect(oakDest());
+    source.connect(musicInput(ctx));
     source.start(t0 + LEAD_IN + AUDIO_OFFSET, DEMO ? DEMO_AT : 0);
   }
   startAt = t0 + LEAD_IN - (DEMO ? DEMO_AT : 0);
@@ -475,6 +519,7 @@ function resumeGame() {
   if (!paused) return;
   paused = false;
   ac.resume();
+  resetClock();
   if (window.OakNative && window.OakNative.song) window.OakNative.song({ cmd: "resume" });
   sinkPlay();
   hideAll();
@@ -484,6 +529,7 @@ function resumeGame() {
 
 function endPlay(showResults = true) {
   playing = false; paused = false;
+  unduckMusic(true);
   $("btnPause").classList.add("hidden");
   if (ac && ac.state === "suspended") ac.resume();
   sinkPlay();
@@ -500,7 +546,24 @@ function endPlay(showResults = true) {
     `<span>Great</span><b>${counts.great}</b>` +
     `<span>OK</span><b>${counts.ok}</b>` +
     `<span>Miss</span><b>${counts.miss}</b>`;
-  $("resAcc").textContent = `Accuracy ${(acc*100).toFixed(1)}% — Max combo ${maxCombo}`;
+  $("resAcc").textContent = `Accuracy ${(acc*100).toFixed(1)}% — Best streak ${maxCombo}`;
+  // extras: full combo, personal best, and which way your timing leans
+  const fullCombo = total > 0 && counts.miss === 0 && maxCombo >= total;
+  const pbKey = `oakBest:${SONGS[songIdx].slug}:${difficulty}`;
+  const prev = +(localStorage.getItem(pbKey) || 0);
+  const isBest = !DEMO && !usingDraft && score > prev;
+  if (isBest) localStorage.setItem(pbKey, score);
+  const bits = [];
+  if (fullCombo) bits.push("FULL COMBO");
+  if (isBest && prev > 0) bits.push("NEW PERSONAL BEST");
+  else if (prev > 0) bits.push("Your best " + prev.toLocaleString());
+  $("resBadges").textContent = bits.join(" · ");
+  $("resBadges").classList.toggle("hidden", !bits.length);
+  if (sync.n >= 10) {
+    const ms = Math.round(sync.sum / sync.n * 1000);
+    $("resTiming").textContent = Math.abs(ms) < 8 ? "Timing: right on the beat"
+      : `Timing: ${Math.abs(ms)} ms ${ms < 0 ? "early" : "late"} on average`;
+  } else $("resTiming").textContent = "";
   lastResult = { song: SONGS[songIdx].slug, diff: difficulty, score,
                  accuracy: +(acc*100).toFixed(1), maxCombo };
   $("lbSubmitRow").classList.toggle("hidden", score <= 0);
@@ -588,28 +651,136 @@ $("btnScores").onclick = () => {
 };
 $("btnScoresBack").onclick = () => show("title");
 
+/* ---------------- input clock ----------------
+   A key or touch is stamped by the browser when it happens, but the
+   handler can run several milliseconds later if the page is busy. We
+   keep a running map from the page clock to the audio clock so a press
+   is judged at the moment it was made, not the moment we got to it.   */
+let clockEst = -Infinity, clockEstAt = 0;
+function sampleClock() {
+  if (!ac || ac.state !== "running") return;
+  const p = performance.now() / 1000;
+  clockEst = Math.max(ac.currentTime - p, clockEst - (p - clockEstAt) * 0.0003);
+  clockEstAt = p;
+}
+function resetClock() { clockEst = -Infinity; }
+function audioTimeOf(e) {
+  if (e && e.timeStamp > 0 && clockEst > -Infinity) {
+    const t = e.timeStamp / 1000 + clockEst;
+    if (Math.abs(t - ac.currentTime) < 0.12) return t;     // sane? use it
+  }
+  return ac.currentTime;
+}
+
+/* ---------------- music response (web) ----------------
+   A miss muffles the band until you land the next note. The dry path is
+   untouched audio; the muffled path only fades in while you are off.  */
+let musicDry = null, musicWet = null, ducked = false, duckAt = 0;
+function musicInput(ctx) {
+  if (!musicDry) {
+    musicDry = ctx.createGain();
+    musicWet = ctx.createGain(); musicWet.gain.value = 0;
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass"; lp.frequency.value = 650; lp.Q.value = 0.6;
+    const input = ctx.createGain();
+    input.connect(musicDry); musicDry.connect(oakDest());
+    input.connect(lp); lp.connect(musicWet); musicWet.connect(oakDest());
+    musicDry._in = input;
+  }
+  return musicDry._in;
+}
+function duckMusic() {
+  if (DEMO || !SETTINGS.duck) return;
+  duckAt = songTime();
+  if (ducked) return;
+  ducked = true;
+  if (window.OakNative) { if (window.OakNative.canDuck) window.OakNative.song({ cmd: "duck", on: true }); return; }
+  if (!musicDry) return;
+  const t = ac.currentTime;
+  musicDry.gain.setTargetAtTime(0.0, t, 0.035);
+  musicWet.gain.setTargetAtTime(0.95, t, 0.035);
+}
+function unduckMusic(fast) {
+  if (!ducked) return;
+  ducked = false;
+  if (window.OakNative) { if (window.OakNative.canDuck) window.OakNative.song({ cmd: "duck", on: false }); return; }
+  if (!musicDry) return;
+  const t = ac.currentTime, tc = fast ? 0.01 : 0.05;
+  musicDry.gain.setTargetAtTime(1.0, t, tc);
+  musicWet.gain.setTargetAtTime(0.0, t, tc);
+}
+
 /* ---------------- judgement ---------------- */
-function pressLane(lane) {
+let noteHead = 0;                 // first note that is still pending or held
+const sync = { errs: [], sum: 0, n: 0 };
+function trackTiming(err) {
+  sync.sum += err; sync.n++;
+  if (!SETTINGS.autoSync || DEMO) return;
+  sync.errs.push(err);
+  if (sync.errs.length < 20) return;
+  const s = [...sync.errs].sort((a, b) => a - b);
+  const med = (s[9] + s[10]) / 2;
+  sync.errs.length = 0;
+  if (Math.abs(med) < 0.012) return;          // already centred
+  // ease the offset toward where this player actually taps
+  latency = Math.max(-0.25, Math.min(0.35, latency + Math.max(-0.02, Math.min(0.02, med * 0.5))));
+  localStorage.setItem("oakLatency", latency.toFixed(4));
+}
+
+function spawnShards(lane, n, white) {
+  const x = laneX(lane, 0), y = vy(0);
+  for (let i = 0; i < n; i++) {
+    const a = -Math.PI / 2 + (Math.random() - 0.5) * 2.2;
+    const sp = 50 + Math.random() * 120;
+    fx.shards.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, lane,
+      life: 0.28 + Math.random() * 0.25, age: 0, size: 2 + Math.random() * 2.5,
+      white: white && i % 3 === 0 });
+  }
+  if (fx.shards.length > 160) fx.shards.splice(0, fx.shards.length - 160);
+}
+
+function pressLane(lane, e) {
   if (!playing || paused) return;
-  const now = songTime() - latency;
+  const st = (e ? audioTimeOf(e) : ac.currentTime) - startAt;
+  const now = st - latency;
   laneFlash[lane] = songTime();
   let best = null, bestDist = Infinity;
-  for (const n of notes) {
+  for (let i = noteHead; i < notes.length; i++) {
+    const n = notes[i];
+    if (n.t - now > WINDOWS.ok) break;
     if (n.state !== "pending" || n.lane !== lane) continue;
     const d = Math.abs(n.t - now);
     if (d < bestDist) { bestDist = d; best = n; }
-    if (n.t - now > WINDOWS.ok) break;
   }
-  if (!best || bestDist > WINDOWS.ok) return;   // empty strum: no penalty
+  if (!best || bestDist > WINDOWS.ok) {
+    // a tap with nothing there: no points lost, but the streak ends
+    if (combo >= 10) {
+      judgements.push({ text: "STRAY", grade: "miss", t: songTime(), lane });
+      fx.banner = null;
+    }
+    combo = 0;
+    laneStray[lane] = songTime();
+    return;
+  }
+  const err = now - best.t;                       // + late, - early
   let grade = bestDist <= WINDOWS.perfect ? "perfect" : bestDist <= WINDOWS.great ? "great" : "ok";
   best.state = best.len > 0 ? "holding" : "hit";
   counts[grade]++;
+  if (bestDist <= WINDOWS.great) trackTiming(err);
+  const multBefore = 1 + Math.min(3, Math.floor(combo / 10));
   combo++; maxCombo = Math.max(maxCombo, combo);
   const mult = 1 + Math.min(3, Math.floor(combo / 10));
   score += POINTS[grade] * mult;
-  judgements.push({ text: grade.toUpperCase(), grade, t: songTime(), lane });
+  fx.comboPop = songTime();
+  if (mult > multBefore) fx.banner = { text: mult === 4 ? "x4 MAX" : "x" + mult, t0: songTime(), color: MULT_COLORS[mult - 1] };
+  else if (combo === 50 || (combo > 0 && combo % 100 === 0)) fx.banner = { text: combo + " STREAK", t0: songTime(), color: "#7ee787" };
+  judgements.push({ text: grade.toUpperCase(), grade, t: songTime(), lane,
+                    tag: grade === "perfect" ? "" : err < 0 ? "EARLY" : "LATE" });
   if (grade === "perfect") fx.echoes.push({ lane, t0: songTime(), s: 1 });
   else if (grade === "great") fx.echoes.push({ lane, t0: songTime(), s: 0.5 });
+  spawnShards(lane, grade === "perfect" ? 10 : grade === "great" ? 6 : 3, grade === "perfect");
+  laneHit[lane] = songTime();
+  unduckMusic();
   if (window.OakNative) {
     window.OakNative.haptic(combo > 0 && combo % 20 === 0 ? "combo" : grade);
   }
@@ -617,13 +788,20 @@ function pressLane(lane) {
 }
 
 function sweepMisses(now) {
-  for (const n of notes) {
-    if (n.state === "pending" && n.t < now - WINDOWS.ok) {
-      n.state = "missed";
-      counts.miss++;
-      if (combo > 0) judgements.push({ text:"MISS", grade:"miss", t: songTime(), lane:n.lane });
-      combo = 0;
-    }
+  while (noteHead < notes.length && notes[noteHead].state !== "pending" &&
+         notes[noteHead].state !== "holding") noteHead++;
+  for (let i = noteHead; i < notes.length; i++) {
+    const n = notes[i];
+    if (n.t >= now - WINDOWS.ok) break;
+    if (n.state !== "pending") continue;
+    n.state = "missed";
+    counts.miss++;
+    fx.ghosts.push({ lane: n.lane, t0: songTime() });
+    if (combo > 0) judgements.push({ text: "MISS", grade: "miss", t: songTime(), lane: n.lane });
+    combo = 0;
+    fx.banner = null;
+    window.OakGame.missAt = performance.now();
+    duckMusic();
   }
 }
 
@@ -632,23 +810,29 @@ function finishHold(n, now) {
   const pts = Math.round(held * 100);
   score += pts;
   n.state = "done";
-  if (held >= n.len - 0.1 && window.OakNative) window.OakNative.haptic("held");
-  judgements.push({ text: held >= n.len - 0.1 ? "HELD +" + pts : "+" + pts,
-                    grade: held >= n.len - 0.1 ? "perfect" : "ok",
-                    t: songTime(), lane: n.lane });
+  const full = held >= n.len - 0.1;
+  if (full && window.OakNative) window.OakNative.haptic("held");
+  if (full) spawnShards(n.lane, 8, true);
+  judgements.push({ text: full ? "HELD +" + pts : "+" + pts,
+                    grade: full ? "perfect" : "ok",
+                    t: songTime(), lane: n.lane, tag: "" });
 }
 
-function releaseLane(lane) {
+function releaseLane(lane, e) {
   laneHeld[lane] = false;
   if (!playing) return;
-  const now = songTime() - latency;
-  for (const n of notes) {
+  const now = (e ? audioTimeOf(e) : ac.currentTime) - startAt - latency;
+  for (let i = noteHead; i < notes.length; i++) {
+    const n = notes[i];
+    if (n.t - now > 1) break;
     if (n.state === "holding" && n.lane === lane) finishHold(n, now);
   }
 }
 
 function processHolds(now) {
-  for (const n of notes) {
+  for (let i = noteHead; i < notes.length; i++) {
+    const n = notes[i];
+    if (n.t - now > 1) break;
     if (n.state === "holding" && now >= n.t + n.len) finishHold(n, now);
   }
 }
@@ -684,13 +868,116 @@ function edgeX(u, v) {
 }
 function vy(v) { return HIT_Y + (HOR_Y - HIT_Y) * proj(Math.max(v, 0)); }
 
+const LANE_DARK  = ["#1c6b27", "#8a281f", "#927719", "#1d4688"];
+const LANE_LIGHT = ["#9df0a5", "#ffa79b", "#fff0a0", "#a3c8ff"];
+const MULT_COLORS = ["#8a7a63", "#3ec54b", "#e8c53a", "#ff6a3a"];
+let laneHit = [-9, -9, -9, -9], laneStray = [-9, -9, -9, -9];
+let lastNow = 0;
+
+// how wide one lane is at depth v, for trails and beams drawn in perspective
+function laneW(v) {
+  const p = proj(Math.max(v, 0));
+  return (W_NEAR + (W_FAR - W_NEAR) * p) / 4;
+}
+function laneQuad(lane, v0, v1, inset) {
+  const a0 = lane / 4 + inset / 4, b0 = (lane + 1) / 4 - inset / 4;
+  g.beginPath();
+  g.moveTo(edgeX(a0, v0), vy(v0)); g.lineTo(edgeX(b0, v0), vy(v0));
+  g.lineTo(edgeX(b0, v1), vy(v1)); g.lineTo(edgeX(a0, v1), vy(v1));
+  g.closePath();
+}
+function drawGem(lane, x, y, rx, ry, glow) {
+  // a little depth: dark underside, body, light top edge, hard outline
+  g.fillStyle = LANE_DARK[lane];
+  gemPath(lane, x, y + ry * 0.42, rx, ry); g.fill();
+  g.fillStyle = LANE_COLORS[lane];
+  gemPath(lane, x, y, rx, ry); g.fill();
+  g.fillStyle = LANE_LIGHT[lane];
+  gemPath(lane, x, y - ry * 0.22, rx * 0.56, ry * 0.5); g.fill();
+  g.strokeStyle = glow ? "rgba(255,255,255,.9)" : "rgba(8,5,6,.75)"; g.lineWidth = glow ? 1.5 : 1.25;
+  gemPath(lane, x, y, rx, ry); g.stroke();
+}
+/* ---- the crowd: silhouettes along the bottom of the frame, as if the
+   camera is held up at the back of the room. Two rows; they bob with the
+   beat, catch the colour of the lights, and put fists up as a streak
+   builds. Drawn in the game layer so they stay small and tidy on every
+   screen shape. ---- */
+let crowd = [], crowdW = 0;
+function buildCrowd() {
+  crowd = []; crowdW = W;
+  let seed = 4242;
+  const r = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (const row of [0, 1]) {                      // 0 = far row (smaller, higher), 1 = near
+    const sc = row ? 1.7 : 1.15;
+    for (let x = -10 + r() * 14; x < W + 20; x += (27 + r() * 9) * sc) {
+      crowd.push({ row, x, sc, top: (row ? 20 : 39) + r() * 9, ph: r() * 0.5,
+                   keen: r(), hat: r() < 0.3, two: r() < 0.5, lean: (r() - 0.5) * 2 });
+    }
+  }
+}
+function drawCrowd(st, phase, en) {
+  if (H > W) return;                               // portrait: the highway owns the bottom
+  if (crowdW !== W) buildCrowd();
+  const hype = Math.min(1, combo / 60);
+  let rim = "#ffb060", rimA = 0.28 + 0.25 * en.e;
+  for (let l = 0; l < 4; l++) {
+    const age = st - laneHit[l];
+    if (age < 0.3) { rim = LANE_COLORS[l]; rimA = 0.75 * (1 - age / 0.3) + 0.3; }
+  }
+  for (const c of crowd) {
+    const s = c.sc;
+    const bob = Math.abs(Math.sin((phase + c.ph) * Math.PI)) * (1.5 + 2.5 * en.e + 3 * hype) * s;
+    const cx = Math.round(c.x + Math.sin((phase + c.ph) * Math.PI) * c.lean * (1 + 2 * hype));
+    const y = Math.round(H - c.top + (SETTINGS.calm ? 0 : -bob));     // top of the shoulders
+    const hw = Math.round(6 * s), hh = Math.round(13 * s), sw = Math.round(15 * s);
+    const body = c.row ? "#0a070b" : "#1b141d";
+    g.fillStyle = body;
+    g.fillRect(cx - sw, y, sw * 2, H - y + 4);                        // shoulders down
+    g.fillRect(cx - sw + 3, y - 2, sw * 2 - 6, 2);
+    g.fillRect(cx - hw, y - hh, hw * 2, hh);                          // head
+    g.fillRect(cx - hw + 1, y - hh - 1, hw * 2 - 2, 1);
+    if (c.hat) g.fillRect(cx - hw - 1, y - hh, hw * 2 + 4, 2);
+    // fists up once the streak passes this person's threshold
+    const up = Math.max(0, Math.min(1, (hype - 0.15 - c.keen * 1.3) * 6));
+    if (up > 0) {
+      const pump = Math.abs(Math.sin((phase + c.ph) * Math.PI)) * 5 * s;
+      const reach = Math.round((hh + 3 + 7 * s * up + (SETTINGS.calm ? 0 : pump)) * up);
+      for (const sd of c.two ? [-1, 1] : [c.lean > 0 ? 1 : -1]) {
+        const ax = cx + sd * (sw - 3);
+        g.fillRect(ax - 1, y - reach, Math.max(2, Math.round(3 * s)), reach + 2);
+        g.fillRect(ax - 2, y - reach - Math.round(4 * s), Math.round(5 * s), Math.round(5 * s));
+      }
+    }
+    // rim light from the stage along the top edges
+    g.globalAlpha = rimA * (c.row ? 0.8 : 0.5);
+    g.fillStyle = rim;
+    g.fillRect(cx - hw + 1, y - hh - 1, hw * 2 - 2, 1);
+    g.fillRect(cx - sw + 3, y - 2, hw > 4 ? sw - hw - 3 : 2, 1);
+    g.fillRect(cx + hw, y - 2, sw - hw - 3, 1);
+    g.globalAlpha = 1;
+  }
+}
+
+function energyAt(t) {
+  if (!energy || t < 0) return { e: 0.2, lo: 0 };
+  const f = t / energy.step, i = Math.floor(f), u = f - i;
+  const a = Math.min(i, energy.e.length - 1), b = Math.min(i + 1, energy.e.length - 1);
+  return { e: energy.e[a] + (energy.e[b] - energy.e[a]) * u,
+           lo: energy.lo[a] + (energy.lo[b] - energy.lo[a]) * u };
+}
+
 function frame() {
   if (!playing || paused) return;
-  const now = songTime() - latency;
+  sampleClock();
+  const st = songTime();
+  const now = st - latency;
+  const dt = Math.max(0, Math.min(0.05, now - lastNow)); lastNow = now;
+  const calm = SETTINGS.calm;
   if (DEMO) {                                  // the bot: every note, perfect
-    for (const n of notes) {
-      if (n.state !== "pending") continue;
+    for (let i = noteHead; i < notes.length; i++) {
+      const n = notes[i];
       if (n.t - now > 0.01) break;
+      if (n.state !== "pending") continue;
       laneHeld[n.lane] = true;
       pressLane(n.lane);
       if (n.len) demoHolds[n.lane] = n.t + n.len;
@@ -701,6 +988,7 @@ function frame() {
   }
   sweepMisses(now);
   processHolds(now);
+  if (ducked && st - duckAt > 1.6) unduckMusic();     // never leave the band muffled for long
 
   // beat clock — follows the live performance's beat map when the chart
   // carries one (v3 charts), else the fixed bpm grid
@@ -719,22 +1007,12 @@ function frame() {
     beatPhase = now / beatLen - beatIdx;                  // 0..1 within beat
   }
   window.OakGame.liveBeat = { idx: beatIdx, phase: beatPhase };
+  const en = energyAt(now);
+  window.OakGame.energy = en;
+  window.OakGame.combo = combo;
   const beatPulse = Math.pow(Math.max(0, 1 - beatPhase * 2.5), 2);
-  if (beatIdx !== fx.lastBeat && now > 0) {
-    fx.lastBeat = beatIdx;
-    // combo feeds the room: more shapes drift up the louder you're going
-    const n = Math.min(6, Math.floor(combo / 10));
-    for (let i = 0; i < n; i++) {
-      fx.ambient.push({
-        x: Math.random() * W, y: H + 12,
-        vx: (Math.random() - 0.5) * 18, vy: -(24 + Math.random() * 46),
-        lane: Math.floor(Math.random() * 4), size: 5 + Math.random() * 10,
-        spin: (Math.random() - 0.5) * 1.6, t0: now,
-      });
-    }
-    if (fx.ambient.length > 70) fx.ambient.splice(0, fx.ambient.length - 70);
-  }
-
+  const mult = 1 + Math.min(3, Math.floor(combo / 10));
+  const multCol = MULT_COLORS[mult - 1];
   const has3d = window.OakBG && window.OakBG.ready;
   if (has3d) {
     g.clearRect(0, 0, W, H);        // stage shows through
@@ -751,75 +1029,99 @@ function frame() {
   }
   g.textAlign = "center";
 
-  // ambient combo particles, behind the highway: lane shapes rising and
-  // breathing on the beat — the room gets livelier the longer the streak
-  if (fx.ambient.length) {
-    const wild = combo >= 40;
-    for (let i = fx.ambient.length - 1; i >= 0; i--) {
-      const a = fx.ambient[i];
-      const age = now - a.t0;
-      a.x += a.vx / 60; a.y += a.vy / 60;
-      if (a.y < -20 || age > 5) { fx.ambient.splice(i, 1); continue; }
-      const breathe = 1 + 0.35 * beatPulse;
-      const alpha = Math.min(1, age * 2) * Math.max(0, 1 - age / 4.5) * (wild ? 0.5 : 0.3);
-      g.save();
-      g.translate(a.x, a.y);
-      g.rotate(a.spin * age);
-      g.globalAlpha = alpha;
-      g.strokeStyle = LANE_COLORS[a.lane];
-      g.lineWidth = 1.5;
-      gemPath(a.lane, 0, 0, a.size * breathe, a.size * breathe * 0.8);
-      g.stroke();
-      if (wild) { g.globalAlpha = alpha * 0.4; g.fillStyle = LANE_COLORS[a.lane]; g.fill(); }
-      g.restore();
-    }
-    g.globalAlpha = 1;
-  }
+  drawCrowd(st, beatIdx + beatPhase, en);
 
-  // highway body — slightly translucent so the stage reads behind it
-  g.fillStyle = has3d ? "rgba(18,11,14,0.82)" : "#191014";
+  // highway body: smoked glass, clearer toward the horizon so the stage
+  // reads behind it, solid by the time it reaches your hands
+  const body = g.createLinearGradient(0, vy(1), 0, vy(0));
+  if (has3d) {
+    // portrait runs the highway over the performer, so it stays darker there
+    body.addColorStop(0, H > W ? "rgba(14,9,13,0.74)" : "rgba(14,9,13,0.50)");
+    body.addColorStop(0.45, H > W ? "rgba(14,9,13,0.84)" : "rgba(14,9,13,0.78)");
+    body.addColorStop(1, "rgba(12,8,11,0.93)");
+  } else { body.addColorStop(0, "#191014"); body.addColorStop(1, "#191014"); }
+  g.fillStyle = body;
   g.beginPath();
   g.moveTo(edgeX(0,0), vy(0)); g.lineTo(edgeX(1,0), vy(0));
   g.lineTo(edgeX(1,1), vy(1)); g.lineTo(edgeX(0,1), vy(1));
   g.closePath(); g.fill();
+  // skirt below the strike line so the receptors sit on something
+  g.fillStyle = has3d ? "rgba(8,5,7,0.93)" : "#120b0e";
+  g.fillRect(edgeX(0,0), vy(0), edgeX(1,0) - edgeX(0,0), H - vy(0));
 
-  g.strokeStyle = "rgba(232,221,201,0.10)"; g.lineWidth = 1;
-  const drawBeatLine = bt => {
+  // lane beams: a held key lights its lane; a clean hit flares it
+  for (let l = 0; l < 4; l++) {
+    const hitAge = st - laneHit[l];
+    const a = (laneHeld[l] ? 0.10 : 0) + (hitAge < 0.25 ? 0.22 * (1 - hitAge / 0.25) : 0);
+    if (a <= 0) continue;
+    const beam = g.createLinearGradient(0, vy(0), 0, vy(1));
+    beam.addColorStop(0, LANE_COLORS[l]); beam.addColorStop(1, "rgba(0,0,0,0)");
+    g.globalAlpha = a; g.fillStyle = beam;
+    laneQuad(l, 0, 1, 0); g.fill();
+    g.globalAlpha = 1;
+  }
+
+  // beat lines; every fourth is a bar line
+  const drawBeatLine = (bt, strong) => {
     const v = (bt - now) / LOOKAHEAD; if (v < 0 || v > 1) return;
+    g.strokeStyle = strong ? "rgba(232,221,201,0.26)" : "rgba(232,221,201,0.09)";
+    g.lineWidth = strong ? 1.5 : 1;
     g.beginPath(); g.moveTo(edgeX(0,v), vy(v)); g.lineTo(edgeX(1,v), vy(v)); g.stroke();
   };
   if (LB && LB.length > 1) {
-    for (let k = beatIdx; k < LB.length && LB[k] < now + LOOKAHEAD; k++) drawBeatLine(LB[k]);
+    for (let k = beatIdx; k < LB.length && LB[k] < now + LOOKAHEAD; k++) drawBeatLine(LB[k], k % 4 === 0);
   } else {
-    const firstBeat = Math.ceil((now - 0.05) / beatLen) * beatLen;
-    for (let bt = firstBeat; bt < now + LOOKAHEAD; bt += beatLen) drawBeatLine(bt);
+    const k0 = Math.ceil((now - 0.05) / beatLen);
+    for (let k = k0; k * beatLen < now + LOOKAHEAD; k++) drawBeatLine(k * beatLen, ((k % 4) + 4) % 4 === 0);
   }
-  g.strokeStyle = "rgba(232,221,201,0.16)";
-  for (let i = 0; i <= 4; i++) {
+  g.lineWidth = 1;
+  g.strokeStyle = "rgba(232,221,201,0.13)";
+  for (let i = 1; i < 4; i++) {
     g.beginPath(); g.moveTo(edgeX(i/4,0), vy(0)); g.lineTo(edgeX(i/4,1), vy(1)); g.stroke();
   }
+  // rails take the multiplier's colour and breathe on the beat
+  for (const u of [0, 1]) {
+    g.strokeStyle = multCol;
+    g.globalAlpha = 0.16 + (mult > 1 ? 0.12 : 0) + (calm ? 0 : 0.14 * beatPulse);
+    g.lineWidth = 5;
+    g.beginPath(); g.moveTo(edgeX(u,0), vy(0)); g.lineTo(edgeX(u,1), vy(1)); g.stroke();
+    g.globalAlpha = mult > 1 ? 0.95 : 0.55; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(edgeX(u,0), vy(0)); g.lineTo(edgeX(u,1), vy(1)); g.stroke();
+  }
+  g.globalAlpha = 1;
+  // strike line
+  g.fillStyle = "rgba(232,221,201,0.22)";
+  g.fillRect(edgeX(0,0), vy(0) - 1, edgeX(1,0) - edgeX(0,0), 2);
 
+  // receptors: squash on press, glow while held, dim red on a stray tap
   for (let l = 0; l < 4; l++) {
     const x = laneX(l, 0), y = vy(0);
-    const since = songTime() - laneFlash[l];
-    const lit = since < 0.12;
+    const since = st - laneFlash[l];
+    const lit = since >= 0 && since < 0.12;
+    const squash = 1 - 0.16 * Math.max(0, Math.min(1, 1 - since / 0.09));
+    const stray = st - laneStray[l] < 0.18;
+    g.fillStyle = "rgba(8,5,7,0.9)";
+    gemPath(l, x, y, 20 * squash, 9 * squash); g.fill();
+    if (lit || laneHeld[l]) {
+      g.globalAlpha = lit ? 0.5 : 0.25; g.fillStyle = stray ? "#6a2a26" : LANE_COLORS[l];
+      gemPath(l, x, y, 20 * squash, 9 * squash); g.fill();
+      g.globalAlpha = 1;
+    }
     g.lineWidth = 2.5;
-    g.strokeStyle = LANE_COLORS[l];
-    g.globalAlpha = lit ? 1 : 0.65;
-    gemPath(l, x, y, 20, 9); g.stroke();
-    if (lit) { g.globalAlpha = 0.35; g.fillStyle = LANE_COLORS[l];
-      gemPath(l, x, y, 20, 9); g.fill(); }
+    g.strokeStyle = stray ? "#8a3a34" : LANE_COLORS[l];
+    g.globalAlpha = lit ? 1 : 0.8;
+    gemPath(l, x, y, 20 * squash, 9 * squash); g.stroke();
     g.globalAlpha = 1;
-    if (!window.OakNative) {           // desktop key labels mean nothing on touch
-      g.fillStyle = "rgba(232,221,201,.5)"; g.font = "9px monospace";
+    if (!window.OakNative && !TOUCH) {           // key labels mean nothing on touch
+      g.fillStyle = "rgba(232,221,201,.55)"; g.font = "9px monospace";
       g.fillText(KEY_LABELS[l], x, y + 26);
     }
   }
 
   // perfect-hit echoes: the lane's shape rings outward from the receptor
-  fx.echoes = fx.echoes.filter(e => songTime() - e.t0 < 0.5);
+  fx.echoes = fx.echoes.filter(e => st - e.t0 < 0.5);
   for (const e of fx.echoes) {
-    const age = (songTime() - e.t0) / 0.5;
+    const age = (st - e.t0) / 0.5;
     const grow = 1 + age * (1.6 + 1.4 * e.s);
     g.globalAlpha = (1 - age) * (0.4 + 0.5 * e.s);
     g.strokeStyle = LANE_COLORS[e.lane];
@@ -835,27 +1137,35 @@ function frame() {
   }
   g.globalAlpha = 1;
 
-  // sustain trails first, so gems draw on top of them
-  function drawTrail(lane, v0, v1, alpha, width) {
-    g.strokeStyle = LANE_COLORS[lane]; g.globalAlpha = alpha;
-    g.lineWidth = width; g.lineCap = "round";
-    g.beginPath(); g.moveTo(laneX(lane, v0), vy(v0));
-    g.lineTo(laneX(lane, v1), vy(v1)); g.stroke();
-    g.globalAlpha = 1; g.lineWidth = 1; g.lineCap = "butt";
+  // sustain trails first, so gems draw on top of them. Drawn as ribbons in
+  // perspective: wide at the strike line, narrowing up the highway.
+  function drawTrail(lane, v0, v1, holding) {
+    const inset = holding ? 0.52 : 0.62;
+    g.globalAlpha = holding ? 0.9 : 0.5;
+    g.fillStyle = LANE_COLORS[lane];
+    laneQuad(lane, v0, v1, inset); g.fill();
+    g.globalAlpha = holding ? 0.9 : 0.45;
+    g.fillStyle = holding ? "#ffffff" : LANE_LIGHT[lane];
+    laneQuad(lane, v0, v1, holding ? 0.86 : 0.9); g.fill();
+    g.globalAlpha = 1;
   }
   const visible = [];
-  for (const n of notes) {
+  for (let i = noteHead; i < notes.length; i++) {
+    const n = notes[i];
     const vh = (n.t - now) / LOOKAHEAD;
     if (vh > 1.05) break;
     if (n.state === "holding") {
       const vt = Math.min((n.t + n.len - now) / LOOKAHEAD, 1);
-      if (vt > 0) drawTrail(n.lane, 0, vt, 0.85, 9 + 4 * Math.abs(Math.sin(now * 9)));
+      if (vt > 0) {
+        drawTrail(n.lane, 0, vt, true);
+        if (Math.random() < 0.5) spawnShards(n.lane, 1, true);   // sparks off the strike line
+      }
       continue;
     }
     if (n.state !== "pending") continue;
     if (n.len > 0) {
       const vt = Math.min((n.t + n.len - now) / LOOKAHEAD, 1);
-      if (vt > 0) drawTrail(n.lane, Math.max(vh, 0), vt, 0.4, 7);
+      if (vt > 0) drawTrail(n.lane, Math.max(vh, 0), vt, false);
     }
     if (vh >= -0.03) visible.push([n, vh]);
   }
@@ -864,33 +1174,60 @@ function frame() {
     const x = laneX(n.lane, v), y = vy(v);
     const p = 1 - proj(Math.max(v,0));
     const rx = 8 + 12*p, ry = 4 + 6*p;
-    g.fillStyle = LANE_COLORS[n.lane];
-    gemPath(n.lane, x, y, rx, ry); g.fill();
-    g.fillStyle = "rgba(255,255,255,.85)";
-    g.beginPath(); g.ellipse(x, y - ry*0.3, rx*0.35, ry*0.32, 0, 0, Math.PI*2); g.fill();
-    g.strokeStyle = "rgba(0,0,0,.5)"; g.lineWidth = 1.5;
-    gemPath(n.lane, x, y, rx, ry); g.stroke();
+    // fade in at the horizon so gems arrive instead of popping
+    g.globalAlpha = Math.min(1, (1 - v) * 9);
+    drawGem(n.lane, x, y, rx, ry, Math.abs(n.t - now) < WINDOWS.great);
   }
+  g.globalAlpha = 1;
+
+  // a missed gem falls through, grey, so you can see what got away
+  fx.ghosts = fx.ghosts.filter(q => st - q.t0 < 0.3);
+  for (const q of fx.ghosts) {
+    const age = (st - q.t0) / 0.3;
+    g.globalAlpha = 0.6 * (1 - age);
+    g.fillStyle = "#5a5058";
+    gemPath(q.lane, laneX(q.lane, 0), vy(0) + 8 + age * 26, 20, 9); g.fill();
+  }
+  g.globalAlpha = 1;
+
+  // shards thrown up by clean hits
+  for (let i = fx.shards.length - 1; i >= 0; i--) {
+    const s = fx.shards[i];
+    s.age += dt;
+    if (s.age > s.life) { fx.shards.splice(i, 1); continue; }
+    s.vy += 330 * dt; s.x += s.vx * dt; s.y += s.vy * dt;
+    g.globalAlpha = 1 - s.age / s.life;
+    g.fillStyle = s.white ? "#ffffff" : LANE_LIGHT[s.lane];
+    g.fillRect(Math.round(s.x), Math.round(s.y), Math.ceil(s.size), Math.ceil(s.size));
+  }
+  g.globalAlpha = 1;
 
   const jcolors = { perfect:"#7ee787", great:"#e8c53a", ok:"#b8a98f", miss:"#e04a3a" };
-  judgements = judgements.filter(j => songTime() - j.t < 0.6);
+  judgements = judgements.filter(j => st - j.t < 0.6);
   for (const j of judgements) {
-    const age = (songTime() - j.t) / 0.6;
+    const age = (st - j.t) / 0.6;
+    const pop = 1 + 0.35 * Math.max(0, 1 - age * 6);
     g.globalAlpha = 1 - age;
-    g.fillStyle = jcolors[j.grade];
-    g.font = "bold 13px monospace";
-    g.fillText(j.text, laneX(j.lane, 0), vy(0) - 34 - age*22);
+    const jx = laneX(j.lane, 0), jy = vy(0) - 34 - age*22;
+    g.font = `bold ${Math.round(13 * pop)}px monospace`;
+    g.fillStyle = "rgba(0,0,0,.7)"; g.fillText(j.text, jx + 1, jy + 1);
+    g.fillStyle = jcolors[j.grade]; g.fillText(j.text, jx, jy);
+    if (j.tag) {
+      g.font = "8px monospace"; g.fillStyle = "#b8a98f";
+      g.fillText(j.tag, jx, jy + 10);
+    }
     g.globalAlpha = 1;
   }
 
   // 80+ combo: the room lights catch fire — screen-edge glow breathing on
-  // the beat, colour rotating through the lanes each beat
+  // the beat, colour rotating through the lanes each beat. With reduced
+  // flashing it holds one steady colour instead.
   if (combo >= 80) {
     const gl = g.createRadialGradient(W/2, H/2, Math.min(W, H) * 0.34,
                                       W/2, H/2, Math.max(W, H) * 0.72);
     gl.addColorStop(0, "rgba(0,0,0,0)");
-    gl.addColorStop(1, LANE_COLORS[beatIdx % 4]);
-    g.globalAlpha = 0.10 + 0.22 * beatPulse;
+    gl.addColorStop(1, calm ? "#e8c53a" : LANE_COLORS[beatIdx % 4]);
+    g.globalAlpha = calm ? 0.14 : 0.10 + 0.22 * beatPulse;
     g.fillStyle = gl;
     g.fillRect(0, 0, W, H);
     g.globalAlpha = 1;
@@ -904,16 +1241,20 @@ function frame() {
   const oc = now - (chart.duration - 8);
   const outroA = Math.max(0, Math.min(1, oc / 0.5, (chart.duration - 0.8 - now) / 0.8));
   const chyA = Math.max(introA, outroA);
+  const portrait = H > W;
   if (chyA > 0 && nowPlaying) {
-    const portrait = H > W;
     const phase = outroA > introA ? oc : clock;
     const label = outroA > introA ? "WRENASMIR · LIVE AT THE OAK"
                                   : "NOW PLAYING · " + nowPlayingDiff;
     const slide = (1 - Math.min(1, phase / 0.5)) * 18;
-    const px = 12 - slide, py = portrait ? 74 : H - 22;
+    const px = 12 - slide, py = portrait ? 84 : H - 22;
     g.globalAlpha = chyA;
     g.textAlign = "left";
-    g.font = "9px monospace"; g.fillStyle = "#8a7a63";
+    g.font = "9px monospace";
+    const tw = Math.max(g.measureText(label).width, nowPlaying.length * 11) + 18;
+    g.fillStyle = "rgba(8,5,7,.6)"; g.fillRect(px - 8, py - 30, tw, 38);
+    g.fillStyle = "#7ee787"; g.fillRect(px - 8, py - 30, 2, 38);
+    g.fillStyle = "#b8a98f";
     g.fillText(label, px, py - 17);
     g.font = "bold 18px monospace";
     g.fillStyle = "rgba(224,74,58,.8)";  g.fillText(nowPlaying, px + 1.5, py);
@@ -924,6 +1265,8 @@ function frame() {
 
   // song progress bar along the top of the highway
   const px0 = CX - W_NEAR/2, px1 = CX + W_NEAR/2;
+  g.fillStyle = "rgba(8,5,7,0.55)";
+  g.fillRect(px0 - 1, 7, px1 - px0 + 2, 5);
   g.fillStyle = "rgba(232,221,201,0.18)";
   g.fillRect(px0, 8, px1 - px0, 3);
   g.fillStyle = "#e8c53a";
@@ -931,22 +1274,56 @@ function frame() {
 
   if (usingDraft) {
     g.textAlign = "center"; g.font = "bold 10px monospace";
-    g.fillStyle = "#e8c53a"; g.fillText("· DRAFT CHART ·", CX, 20);
+    g.fillStyle = "#e8c53a"; g.fillText("· DRAFT CHART ·", CX, 24);
   }
+
+  // score plate: score, multiplier, and ten pips counting to the next one
+  g.fillStyle = "rgba(8,5,7,0.62)"; g.fillRect(6, 6, 118, 46);
+  g.fillStyle = multCol; g.fillRect(6, 6, 2, 46);
   g.textAlign = "left"; g.font = "bold 16px monospace";
-  g.fillStyle = "#e8ddc9"; g.fillText(score.toLocaleString(), 12, 24);
-  const mult = 1 + Math.min(3, Math.floor(combo / 10));
-  g.font = "11px monospace"; g.fillStyle = "#8a7a63";
-  g.fillText("x" + mult + (combo >= 10 ? "  combo " + combo : ""), 12, 40);
-  if (combo >= 10) {
-    g.textAlign = "center";
-    g.font = `bold ${Math.round(20 + 5 * beatPulse)}px monospace`;
-    g.fillStyle = "#e8c53a"; g.globalAlpha = 0.9;
-    g.fillText(combo + "", CX, 40); g.globalAlpha = 1;
+  g.fillStyle = "#e8ddc9"; g.fillText(score.toLocaleString(), 14, 24);
+  g.font = "bold 12px monospace"; g.fillStyle = multCol;
+  g.fillText("x" + mult, 14, 43);
+  const pips = mult >= 4 ? 10 : combo % 10;
+  for (let i = 0; i < 10; i++) {
+    g.fillStyle = i < pips ? multCol : "rgba(232,221,201,0.16)";
+    g.fillRect(38 + i * 8, 35, 6, 8);
   }
+
+  // streak counter above the highway, popping on every hit
+  if (combo >= 5) {
+    const popAge = st - fx.comboPop;
+    const pop = 1 + 0.3 * Math.max(0, 1 - popAge / 0.1);
+    g.textAlign = "center";
+    const cy = 40;
+    g.font = `bold ${Math.round(22 * pop)}px monospace`;
+    g.fillStyle = "rgba(0,0,0,.65)"; g.fillText(combo + "", CX + 1, cy + 2);
+    g.fillStyle = multCol; g.fillText(combo + "", CX, cy);
+    g.font = "8px monospace"; g.fillStyle = "#b8a98f";
+    g.fillText("STREAK", CX, cy + 11);
+  }
+
+  // multiplier and streak banners
+  if (fx.banner) {
+    const age = (st - fx.banner.t0) / 0.9;
+    if (age >= 1) fx.banner = null;
+    else {
+      const sc = 1 + 0.6 * Math.max(0, 1 - age * 5);
+      g.textAlign = "center";
+      g.globalAlpha = Math.min(1, (1 - age) * 2.5);
+      g.font = `bold ${Math.round(26 * sc)}px monospace`;
+      const by = vy(0.55);
+      g.fillStyle = "rgba(0,0,0,.7)"; g.fillText(fx.banner.text, CX + 2, by + 2);
+      g.fillStyle = fx.banner.color; g.fillText(fx.banner.text, CX, by);
+      g.globalAlpha = 1;
+    }
+  }
+
   if (now < 0) {
-    g.textAlign = "center"; g.font = "bold 34px monospace"; g.fillStyle = "#7ee787";
-    g.fillText(Math.ceil(-now / (60/chart.bpm)) + "", CX, H/2 - 40);
+    g.textAlign = "center"; g.font = "bold 34px monospace";
+    const cnt = Math.ceil(-now / (60/chart.bpm)) + "";
+    g.fillStyle = "rgba(0,0,0,.7)"; g.fillText(cnt, CX + 2, vy(0.5) + 2);
+    g.fillStyle = "#7ee787"; g.fillText(cnt, CX, vy(0.5));
   }
   g.textAlign = "center";
 
@@ -1018,8 +1395,8 @@ function finishCal(ok) {
     latency = s[Math.floor(s.length/2)];
     localStorage.setItem("oakLatency", latency.toFixed(4));
     $("calStatus").textContent = "offset " + Math.round(latency*1000) + " ms — saved";
-    setTimeout(() => show("title"), 1200);
-  } else show("title");
+    setTimeout(() => { paintSettings(); show("settings"); }, 1200);
+  } else { paintSettings(); show("settings"); }
 }
 
 /* ---------------- input ---------------- */
@@ -1028,13 +1405,13 @@ document.addEventListener("keydown", e => {
   if (e.repeat) return;
   const lane = LANE_KEYS.indexOf(e.code);
   if (calActive) { calTap(); return; }
-  if (lane >= 0) { e.preventDefault(); laneHeld[lane] = true; pressLane(lane); }
+  if (lane >= 0) { e.preventDefault(); laneHeld[lane] = true; pressLane(lane, e); }
   if (e.code === "KeyP" && playing) { paused ? resumeGame() : pauseGame(); }
 });
 document.addEventListener("keyup", e => {
   if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
   const lane = LANE_KEYS.indexOf(e.code);
-  if (lane >= 0) releaseLane(lane);
+  if (lane >= 0) releaseLane(lane, e);
 });
 cv.addEventListener("pointerdown", e => {
   if (calActive) { calTap(); return; }
@@ -1046,11 +1423,11 @@ cv.addEventListener("pointerdown", e => {
   const lane = Math.max(0, Math.min(3, Math.floor((x - (CX - W_NEAR/2)) / (W_NEAR/4))));
   pointerLanes.set(e.pointerId, lane);
   laneHeld[lane] = true;
-  pressLane(lane);
+  pressLane(lane, e);
 });
 function pointerEnd(e) {
   const lane = pointerLanes.get(e.pointerId);
-  if (lane !== undefined) { pointerLanes.delete(e.pointerId); releaseLane(lane); }
+  if (lane !== undefined) { pointerLanes.delete(e.pointerId); releaseLane(lane, e); }
 }
 cv.addEventListener("pointerup", pointerEnd);
 cv.addEventListener("pointercancel", pointerEnd);
@@ -1100,6 +1477,23 @@ $("btnPlay").onclick = async () => {
   $("btnPlay").innerHTML = "&#9654; Take the stage";
 };
 $("btnCal").onclick = () => startCal();
+
+/* ---------------- settings ---------------- */
+function saveSettings() { localStorage.setItem("oakSettings", JSON.stringify(SETTINGS)); }
+function paintSettings() {
+  $("setSpeed").lastElementChild.textContent = SPEEDS[SETTINGS.speed].name;
+  $("setDuck").lastElementChild.textContent = SETTINGS.duck ? "On" : "Off";
+  $("setSync").lastElementChild.textContent = SETTINGS.autoSync ? "On" : "Off";
+  $("setCalm").lastElementChild.textContent = SETTINGS.calm ? "On" : "Off";
+  $("setNote").textContent = "Timing offset " + Math.round(latency * 1000) + " ms" +
+    (SETTINGS.autoSync ? " (adjusts itself as you play)" : " (set by Calibrate)");
+}
+$("btnSettings").onclick = () => { paintSettings(); show("settings"); };
+$("btnSettingsBack").onclick = () => show("title");
+$("setSpeed").onclick = () => { SETTINGS.speed = (SETTINGS.speed + 1) % SPEEDS.length; saveSettings(); paintSettings(); };
+$("setDuck").onclick = () => { SETTINGS.duck = !SETTINGS.duck; saveSettings(); paintSettings(); };
+$("setSync").onclick = () => { SETTINGS.autoSync = !SETTINGS.autoSync; saveSettings(); paintSettings(); };
+$("setCalm").onclick = () => { SETTINGS.calm = !SETTINGS.calm; saveSettings(); paintSettings(); };
 $("btnRetry").onclick = () => startPlay();
 $("btnBack").onclick = () => show("title");
 $("btnPause").onclick = () => pauseGame();
@@ -1114,9 +1508,12 @@ $("btnQuit").onclick = () => endPlay(false);
 <script type="module">
 /* ================= 3D stage behind the highway =================
    Blender exports Z-up -> glTF Y-up: character height is +Y and he
-   faces +Z, toward the camera. Animation is procedural, driven by
-   the chart BPM through window.OakGame — never by wall-clock guesses,
-   so the sway locks to the music exactly like the notes do.        */
+   faces +Z, toward the camera. The performer and his kit come from
+   Blender (assets/*.glb); the room around them - walls, lights, PA,
+   crowd - is built here from boxes so it stays tiny and tweakable.
+   Everything that moves is driven by the audio clock through
+   window.OakGame, never by wall-clock guesses, so the room locks to
+   the music exactly like the notes do.                              */
 import * as THREE from "three";
 import { GLTFLoader } from "./assets/vendor/GLTFLoader.js";
 
@@ -1136,31 +1533,94 @@ if (location.search.includes("stageview")) {
 }
 renderer.setPixelRatio(1);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+const calm = () => !!(window.OakSettings && window.OakSettings.calm);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0a0708);
-scene.fog = new THREE.Fog(0x0a0708, 6, 12);
+scene.background = new THREE.Color(0x070506);
+scene.fog = new THREE.Fog(0x0d0809, 5.5, 15);
+
+/* ---- PSX finish: the scene renders to a small target, then one pass
+   crushes it to 15-bit colour with an ordered dither and a vignette ---- */
+// half-float keeps the bright beams from clipping; older phones that cannot
+// render to it fall back to ordinary 8-bit
+const floatOK = renderer.extensions.has("EXT_color_buffer_float") ||
+                renderer.extensions.has("EXT_color_buffer_half_float");
+const rt = new THREE.WebGLRenderTarget(640, 360, {
+  minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+  type: floatOK ? THREE.HalfFloatType : THREE.UnsignedByteType, depthBuffer: true });
+const postScene = new THREE.Scene();
+const postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const postMat = new THREE.ShaderMaterial({
+  uniforms: { tDiffuse: { value: rt.texture }, uLift: { value: 0 }, uTint: { value: new THREE.Color(0, 0, 0) } },
+  vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
+  fragmentShader: `
+    varying vec2 vUv; uniform sampler2D tDiffuse; uniform float uLift; uniform vec3 uTint;
+    float bayer(vec2 p){
+      int x = int(mod(p.x, 4.0)), y = int(mod(p.y, 4.0));
+      int i = x + y * 4;
+      float m = 0.0;
+      if (i==0) m=0.0; else if (i==1) m=8.0; else if (i==2) m=2.0; else if (i==3) m=10.0;
+      else if (i==4) m=12.0; else if (i==5) m=4.0; else if (i==6) m=14.0; else if (i==7) m=6.0;
+      else if (i==8) m=3.0; else if (i==9) m=11.0; else if (i==10) m=1.0; else if (i==11) m=9.0;
+      else if (i==12) m=15.0; else if (i==13) m=7.0; else if (i==14) m=13.0; else m=5.0;
+      return (m + 0.5) / 16.0;
+    }
+    void main(){
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      c = c / (1.0 + c * 0.35);                       // soft shoulder so hot beams keep colour
+      c = pow(max(c, 0.0), vec3(1.0 / 2.2));
+      float l = dot(c, vec3(0.299, 0.587, 0.114));
+      c = mix(vec3(l), c, 1.18);                      // a touch more saturation
+      c += uTint * uLift;
+      vec2 q = vUv - 0.5;
+      c *= 1.0 - dot(q, q) * 0.55;
+      c = floor(c * 31.0 + bayer(gl_FragCoord.xy)) / 31.0;
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+  depthTest: false, depthWrite: false });
+postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMat));
+
+/* vertex snap: positions land on a coarse screen grid, so edges shimmer
+   the way 32-bit consoles did whenever the camera or performer moves */
+const snapU = { value: new THREE.Vector2(160, 90) };
+function psx(mat) {
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uSnap = snapU;
+    sh.vertexShader = sh.vertexShader
+      .replace("void main() {", "uniform vec2 uSnap;\nvoid main() {")
+      .replace("#include <project_vertex>", `#include <project_vertex>
+        if (gl_Position.w > 0.0) {
+          gl_Position.xy = floor(gl_Position.xy / gl_Position.w * uSnap + 0.5) / uSnap * gl_Position.w;
+        }`);
+  };
+  return mat;
+}
 
 const camera = new THREE.PerspectiveCamera(38, 640/360, 0.1, 40);
+const camBase = new THREE.Vector3(), camLook = new THREE.Vector3();
 function fit() {
   // mirror the 2D layout's adaptive internal resolution
   const gameCv = document.getElementById("cv");
   const w = gameCv.width, h = gameCv.height;
   renderer.setSize(w, h, false);        // PSX res; CSS upscales pixelated
+  rt.setSize(w, h);
+  snapU.value.set(w / 4, h / 4);
   camera.aspect = w / h;
   if (h > w) {
     // head and chest clear above the highway horizon; taller screens pull
     // the camera back so the performer never outgrows the frame
     const dist = 3.5 + Math.max(0, (h - 640)) * 0.005;
-    camera.position.set(0, 1.35, dist);
-    camera.lookAt(0, 1.25, 0);
+    camBase.set(0, 1.35, dist);
+    camLook.set(0, 1.25, 0);
   } else {
     // pan right so the performer stands in the left third; scale the pan
     // with aspect so squarer screens (iPad) keep him in frame
     const pan = 0.68 * ((w / h) / (16 / 9));
-    camera.position.set(pan, 1.55, 3.15);
-    camera.lookAt(pan, 1.02, 0);
+    camBase.set(pan, 1.55, 3.15);
+    camLook.set(pan, 1.02, 0);
   }
+  camera.position.copy(camBase);
+  camera.lookAt(camLook);
   camera.updateProjectionMatrix();
 }
 fit();
@@ -1169,70 +1629,428 @@ window.addEventListener("orientationchange", () => setTimeout(fit, 120));
 setTimeout(fit, 500);      // after the classic script's late re-measures
 setTimeout(fit, 1300);
 
-// warm pub lighting
-scene.add(new THREE.AmbientLight(0x51403a, 1.1));
+/* ---------------- pixel textures, painted at load ---------------- */
+function rnd(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+function tex(w, h, draw, rx = 1, ry = 1) {
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  draw(c.getContext("2d"), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestFilter;
+  t.generateMipmaps = false;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry);
+  return t;
+}
+const brickTex = (rx, ry) => tex(64, 64, (g, w, h) => {
+  const r = rnd(7);
+  g.fillStyle = "#0e2623"; g.fillRect(0, 0, w, h);
+  for (let row = 0; row < 8; row++) {
+    const off = row % 2 ? 8 : 0;
+    for (let x = -16; x < w; x += 16) {
+      const v = r();
+      g.fillStyle = v < 0.2 ? "#1f4a43" : v < 0.55 ? "#1a403a" : v < 0.9 ? "#163832" : "#24524a";
+      g.fillRect(x + off + 1, row * 8 + 1, 14, 6);
+      if (r() < 0.3) { g.fillStyle = "rgba(0,0,0,.22)"; g.fillRect(x + off + 1 + (r() * 10 | 0), row * 8 + 2, 3, 2); }
+    }
+  }
+}, rx, ry);
+const plankTex = (rx, ry, base = ["#3a2218", "#44281b", "#331d14", "#4b2d1e"]) => tex(64, 64, (g, w, h) => {
+  const r = rnd(11);
+  for (let x = 0; x < w; x += 8) {
+    g.fillStyle = base[(r() * base.length) | 0]; g.fillRect(x, 0, 8, h);
+    g.fillStyle = "rgba(0,0,0,.35)"; g.fillRect(x, 0, 1, h);
+    g.fillStyle = "rgba(255,220,170,.06)"; g.fillRect(x + 1, 0, 1, h);
+    for (let k = 0; k < 3; k++) { g.fillStyle = "rgba(0,0,0,.16)"; g.fillRect(x + 2 + (r() * 4 | 0), r() * h | 0, 1, 4 + (r() * 9 | 0)); }
+  }
+}, rx, ry);
+const signTex = tex(128, 64, (g, w, h) => {
+  g.fillStyle = "#12251c"; g.fillRect(0, 0, w, h);
+  g.strokeStyle = "#d9a441"; g.lineWidth = 2; g.strokeRect(3, 3, w - 6, h - 6);
+  g.strokeStyle = "#8a6420"; g.lineWidth = 1; g.strokeRect(6.5, 6.5, w - 13, h - 13);
+  // a small oak: trunk, then a canopy of overlapping blocks
+  g.fillStyle = "#8a5a2b"; g.fillRect(24, 36, 5, 16); g.fillRect(20, 50, 13, 3);
+  g.fillStyle = "#3f9a4c";
+  for (const [x, y, s] of [[14, 20, 14], [24, 14, 14], [32, 22, 12], [19, 28, 16], [10, 28, 9]]) g.fillRect(x, y, s, s * 0.8);
+  g.fillStyle = "#62c26b";
+  for (const [x, y, s] of [[17, 22, 6], [27, 17, 6], [33, 25, 4]]) g.fillRect(x, y, s, s * 0.7);
+  g.fillStyle = "#e8c468"; g.font = "bold 17px Georgia, serif"; g.textBaseline = "middle";
+  g.fillText("THE OAK", 47, 28, 72);
+  g.fillStyle = "#b08a3c"; g.font = "8px Georgia, serif"; g.fillText("LIVE MUSIC TONIGHT", 47, 46, 72);
+});
+const windowTex = tex(32, 48, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, "#0b1230"); gr.addColorStop(0.7, "#1b2a5c"); gr.addColorStop(1, "#3a2f55");
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  const r = rnd(3);
+  g.fillStyle = "#cfd8ff"; for (let i = 0; i < 9; i++) g.fillRect(r() * w | 0, r() * 24 | 0, 1, 1);
+  g.fillStyle = "#ffd98a"; g.fillRect(22, 30, 3, 3);                       // streetlight
+  g.fillStyle = "rgba(255,217,138,.25)"; g.fillRect(20, 28, 7, 7);
+  g.fillStyle = "#0a0d1c"; g.fillRect(0, 40, 12, 8); g.fillRect(12, 36, 9, 12); g.fillRect(21, 42, 11, 6);
+  g.fillStyle = "#24160f"; g.fillRect(15, 0, 2, h); g.fillRect(0, 22, w, 2);  // glazing bars
+});
+const posterTex = (seed, bg, ink, word) => tex(32, 44, (g, w, h) => {
+  const r = rnd(seed);
+  g.fillStyle = bg; g.fillRect(0, 0, w, h);
+  g.fillStyle = ink;
+  for (let i = 0; i < 5; i++) g.fillRect(3 + (r() * 18 | 0), 4 + (r() * 22 | 0), 4 + (r() * 9 | 0), 2 + (r() * 7 | 0));
+  g.fillRect(3, 32, 26, 1);
+  g.font = "bold 7px monospace"; g.fillText(word, 3, 40);
+});
+
+/* ---------------- the room ---------------- */
+const std = (o) => psx(new THREE.MeshStandardMaterial(Object.assign({ roughness: 1, metalness: 0, flatShading: true }, o)));
+function box(w, h, d, mat, x, y, z, parent = scene) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z); parent.add(m); return m;
+}
+const FLOOR_Y = -1.2;           // the audience stands well below the stage
+const BACK_Z = -2.85, SIDE_X = 4.7, ROOM_TOP = 3.5;
+
+const mBrick = std({ map: brickTex(10, 4) });
+const mBrickSide = std({ map: brickTex(7, 4) });
+const mPanel = std({ map: plankTex(10, 1) });
+const mWoodDk = std({ color: 0x2a1a12 });
+const mWoodRail = std({ color: 0x5a3a24 });
+const mMetal = std({ color: 0x16161a, metalness: 0.3, roughness: 0.7 });
+const mBlack = std({ color: 0x0c0b0d });
+
+// back wall, timber wainscot and rail
+box(SIDE_X * 2, ROOM_TOP - FLOOR_Y, 0.1, mBrick, 0, (ROOM_TOP + FLOOR_Y) / 2, BACK_Z - 0.05);
+box(SIDE_X * 2, 1.15, 0.06, mPanel, 0, 0.575, BACK_Z + 0.03);
+box(SIDE_X * 2, 0.07, 0.11, mWoodRail, 0, 1.17, BACK_Z + 0.05);
+box(SIDE_X * 2, 0.5, 0.07, mWoodDk, 0, FLOOR_Y + 0.25 + 0.0, BACK_Z + 0.03);
+// side walls
+for (const s of [-1, 1]) {
+  box(0.1, ROOM_TOP - FLOOR_Y, 7, mBrickSide, s * (SIDE_X + 0.05), (ROOM_TOP + FLOOR_Y) / 2, BACK_Z + 3.5);
+  box(0.06, 1.15, 7, mPanel, s * (SIDE_X - 0.03), 0.575, BACK_Z + 3.5);
+  box(0.11, 0.07, 7, mWoodRail, s * (SIDE_X - 0.05), 1.17, BACK_Z + 3.5);
+}
+// ceiling and beams
+box(SIDE_X * 2, 0.1, 7, mBlack, 0, ROOM_TOP + 0.05, BACK_Z + 3.5);
+for (const z of [-2.2, -0.9, 0.5, 1.9]) box(SIDE_X * 2, 0.2, 0.18, mWoodDk, 0, ROOM_TOP - 0.1, z);
+// audience floor and the stage riser's skirt
+box(SIDE_X * 2, 0.1, 9, std({ map: plankTex(9, 9, ["#1c1210", "#221612", "#19100e"]) }), 0, FLOOR_Y - 0.05, 1.4);
+const mSkirt = std({ map: plankTex(6, 0.5, ["#2a1712", "#33201a", "#24130f"]) });
+box(6.02, -0.26 - FLOOR_Y, 0.06, mSkirt, 0, (-0.26 + FLOOR_Y) / 2, 1.62);
+box(6.02, 0.05, 0.1, mWoodRail, 0, -0.262, 1.63);
+
+// pub sign, lit by its own little glow
+const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.36, 0.68),
+  psx(new THREE.MeshStandardMaterial({ map: signTex, emissive: 0xffffff, emissiveMap: signTex,
+    emissiveIntensity: 0.55, roughness: 1 })));
+sign.position.set(-1.78, 1.6, BACK_Z + 0.07); scene.add(sign);
+box(1.46, 0.78, 0.05, mWoodDk, -1.78, 1.6, BACK_Z + 0.03);
+
+// window onto the street
+const win = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 1.4), new THREE.MeshBasicMaterial({ map: windowTex }));
+win.position.set(3.05, 1.95, BACK_Z + 0.06); scene.add(win);
+box(1.11, 1.56, 0.05, mWoodRail, 3.05, 1.95, BACK_Z + 0.02);
+box(1.2, 0.06, 0.16, mWoodRail, 3.05, 1.2 + 0.0, BACK_Z + 0.08);
+
+// gig posters
+for (const [x, y, seed, bg, ink, word] of [
+  [1.15, 1.95, 21, "#d8c9a0", "#a3312a", "FRI 8PM"],
+  [1.75, 1.83, 42, "#20304a", "#e8c53a", "OPEN MIC"],
+  [-3.75, 1.85, 77, "#e0d6bf", "#274b3c", "TRIVIA"]]) {
+  const p = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.58),
+    std({ map: posterTex(seed, bg, ink, word), flatShading: false }));
+  p.position.set(x, y, BACK_Z + 0.07); p.rotation.z = (seed % 5 - 2) * 0.012; scene.add(p);
+}
+
+/* ---- lighting rig: a bar of four cans, one per lane ---- */
+const BAR_Y = 2.34, BAR_Z = -2.35;
+const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 6.6, 6), mMetal);
+bar.rotation.z = Math.PI / 2; bar.position.set(0, BAR_Y, BAR_Z); scene.add(bar);
+for (const x of [-3.2, 3.2]) box(0.05, ROOM_TOP - BAR_Y, 0.05, mMetal, x, (ROOM_TOP + BAR_Y) / 2, BAR_Z);
+
+const beamMat = (hex) => new THREE.ShaderMaterial({
+  uniforms: { uColor: { value: new THREE.Color(hex) }, uPower: { value: 0.2 } },
+  vertexShader: `varying vec2 vUv; varying vec3 vN; varying vec3 vV;
+    void main(){ vUv = uv; vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz);
+      gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `varying vec2 vUv; varying vec3 vN; varying vec3 vV;
+    uniform vec3 uColor; uniform float uPower;
+    void main(){
+      float along = pow(vUv.y, 1.7);                      // bright at the lamp, gone by the floor
+      float side = pow(abs(dot(normalize(vN), normalize(vV))), 1.4);
+      gl_FragColor = vec4(uColor * along * side * uPower, 1.0);
+    }`,
+  blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: false });
+
+const cans = [];
+const DOWN = new THREE.Vector3(0, -1, 0);
+[-2.25, -0.75, 0.75, 2.25].forEach((x, i) => {
+  const grp = new THREE.Group();
+  grp.position.set(x, BAR_Y - 0.14, BAR_Z + 0.05);
+  const target = new THREE.Vector3(x * 0.42, 0, 0.35);
+  const dir = target.clone().sub(grp.position);
+  const len = dir.length();
+  grp.quaternion.setFromUnitVectors(DOWN, dir.normalize());
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.26, 8), mMetal);
+  body.position.y = 0.02; grp.add(body);
+  const lens = new THREE.Mesh(new THREE.CircleGeometry(0.115, 8), new THREE.MeshBasicMaterial({ color: LANE_RGB[i] }));
+  lens.rotation.x = Math.PI / 2; lens.position.y = -0.115; grp.add(lens);
+  const geo = new THREE.ConeGeometry(0.95, len, 14, 1, true);
+  geo.translate(0, -len / 2, 0);                       // apex at the lamp
+  const mat = beamMat(LANE_RGB[i]);
+  const beam = new THREE.Mesh(geo, mat); beam.position.y = -0.1; grp.add(beam);
+  scene.add(grp);
+  const pool = new THREE.Mesh(new THREE.CircleGeometry(0.85, 12),
+    new THREE.MeshBasicMaterial({ color: LANE_RGB[i], blending: THREE.AdditiveBlending, transparent: true,
+      opacity: 0.1, depthWrite: false, fog: false }));
+  pool.rotation.x = -Math.PI / 2; pool.position.set(target.x, 0.035, target.z); scene.add(pool);
+  cans.push({ grp, mat, lens, pool, base: grp.quaternion.clone(), glow: 0, i });
+});
+
+// festoon lights swagged along the back wall
+const FEST_COL = [0xffc878, 0xff6a4a, 0xffe07a, 0x6fe37a, 0x6aa8ff];
+const festoon = { pts: [], mesh: null };
+{
+  const linePts = [];
+  const posts = [-4.5, -1.5, 1.5, 4.5];
+  for (let s = 0; s < posts.length - 1; s++) {
+    for (let k = 0; k <= 9; k++) {
+      const u = k / 9, x = posts[s] + (posts[s + 1] - posts[s]) * u;
+      const y = 2.58 - Math.sin(u * Math.PI) * 0.17;
+      linePts.push(new THREE.Vector3(x, y, BACK_Z + 0.22));
+      if (k > 0 && k < 9) festoon.pts.push(new THREE.Vector3(x, y - 0.05, BACK_Z + 0.22));
+    }
+  }
+  scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts),
+    new THREE.LineBasicMaterial({ color: 0x050505 })));
+  festoon.mesh = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.05, 0),
+    new THREE.MeshBasicMaterial({ fog: false }), festoon.pts.length);
+  const m4 = new THREE.Matrix4();
+  festoon.pts.forEach((p, i) => { m4.setPosition(p); festoon.mesh.setMatrixAt(i, m4);
+    festoon.mesh.setColorAt(i, new THREE.Color(FEST_COL[i % 5])); });
+  scene.add(festoon.mesh);
+}
+
+// PA speakers either side of the stage, woofers that move with the low end
+const woofers = [];
+for (const s of [-1, 1]) {
+  const g = new THREE.Group();
+  g.position.set(s * 2.55, 0, 0.7); g.rotation.y = -s * 0.28;
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 1.0, 6), mMetal); pole.position.y = 0.5; g.add(pole);
+  for (const a of [0, 2.1, 4.2]) {
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.5, 4), mMetal);
+    leg.position.set(Math.cos(a) * 0.17, 0.14, Math.sin(a) * 0.17);
+    leg.rotation.z = Math.cos(a) * 0.75; leg.rotation.x = -Math.sin(a) * 0.75; g.add(leg);
+  }
+  box(0.5, 0.82, 0.42, std({ color: 0x17171b }), 0, 1.38, 0, g);
+  box(0.46, 0.78, 0.02, std({ color: 0x0b0b0d }), 0, 1.38, 0.215, g);
+  const wf = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.17, 0.03, 10), std({ color: 0x2c2c33 }));
+  wf.rotation.x = Math.PI / 2; wf.position.set(0, 1.24, 0.235); g.add(wf);
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.035, 8), std({ color: 0x4a4a55 }));
+  cap.rotation.x = Math.PI / 2; cap.position.set(0, 1.24, 0.245); g.add(cap);
+  box(0.3, 0.12, 0.03, std({ color: 0x26262c }), 0, 1.62, 0.235, g);
+  scene.add(g);
+  woofers.push(wf, cap);
+}
+// monitor wedge at the lip, and a pint on the amp
+const wedge = box(0.62, 0.3, 0.4, std({ color: 0x151518 }), 1.25, 0.14, 1.12);
+wedge.rotation.x = 0.5; wedge.rotation.y = -0.25;
+const pint = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.033, 0.13, 8),
+  psx(new THREE.MeshStandardMaterial({ color: 0xc8791a, emissive: 0x6a3a08, roughness: 0.4 })));
+pint.position.set(1.33, 0.72, -0.86); scene.add(pint);
+const head = new THREE.Mesh(new THREE.CylinderGeometry(0.041, 0.041, 0.025, 8), std({ color: 0xf2ead6 }));
+head.position.set(1.33, 0.795, -0.86); scene.add(head);
+
+/* ---- lights that actually illuminate ---- */
+const ambient = new THREE.AmbientLight(0x5a4640, 0.9);
+scene.add(ambient);
 const key = new THREE.SpotLight(0xffd9a0, 55, 14, 0.7, 0.45);
 key.position.set(0.8, 3.6, 2.6); key.target.position.set(0, 1, 0.3);
 scene.add(key, key.target);
 const rim1 = new THREE.PointLight(0xb03a8e, 8, 7);  rim1.position.set(-2.2, 1.6, -0.8);
 const rim2 = new THREE.PointLight(0x2a6a8e, 8, 7);  rim2.position.set(2.2, 1.4, -0.6);
 scene.add(rim1, rim2);
+// warm wash up the back wall so the room is always readable
+const wallWash = new THREE.PointLight(0xffb060, 14, 9); wallWash.position.set(-0.6, 2.2, -1.2);
+scene.add(wallWash);
 // hit flash light above the player, colored per lane on hits
 const flash = new THREE.PointLight(0xffffff, 0, 6);
 flash.position.set(0, 2.3, 1.2);
 scene.add(flash);
+// two colour washes that take on the lane colours being played
+const washL = new THREE.PointLight(0xffffff, 0, 8); washL.position.set(-1.6, 2.1, 0.4);
+const washR = new THREE.PointLight(0xffffff, 0, 8); washR.position.set(1.9, 2.1, 0.2);
+scene.add(washL, washR);
+const washColL = new THREE.Color(0x000000), washColR = new THREE.Color(0x000000), tmpCol = new THREE.Color();
 
+/* ---------------- performer ---------------- */
 const charGroup = new THREE.Group();
 const headPivot = new THREE.Group();
 scene.add(charGroup);
+const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.36, 10),
+  new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.42, depthWrite: false }));
+shadow.rotation.x = -Math.PI / 2; shadow.position.set(0, 0.04, 0.03); scene.add(shadow);
 
 const loader = new GLTFLoader();
 const HEAD_PARTS = ["Head", "Face", "CapCrown", "CapBrim", "CapButton", "CapApple", "CapLeaf"];
+const rig = { slide: [], tap: [], mouth: null, foot: null };
 let flashPower = 0;
+
+function pivotAt(obj, point) {           // re-root a part on a pivot so it can turn or scale in place
+  const p = new THREE.Group(); p.position.copy(point);
+  obj.parent.add(p); p.attach(obj); return p;
+}
 
 Promise.all([
   loader.loadAsync("assets/stage.glb"),
   loader.loadAsync("assets/wrenasmir.glb"),
 ]).then(([stage, wren]) => {
+  for (const root of [stage.scene, wren.scene]) {
+    root.traverse(o => { if (o.isMesh) psx(o.material); });
+  }
   scene.add(stage.scene);
   charGroup.add(wren.scene);
+  wren.scene.updateMatrixWorld(true);
+  const byName = {};
+  wren.scene.traverse(o => { byName[o.name.replace(/[._]/g, "")] = o; });
   // re-root the head parts on a pivot at the neck so he can nod
   headPivot.position.set(0, 1.5, 0);
   charGroup.add(headPivot);
   const parts = [];
   wren.scene.traverse(o => { if (HEAD_PARTS.includes(o.name)) parts.push(o); });
   parts.forEach(p => headPivot.attach(p));
+  // left hand rides the Otamatone's neck; the arm follows it part of the way
+  for (const [n, wgt] of [["HandL", 1], ["ThumbL", 1], ["ForearmL", 0.55], ["UpperArmL", 0.18]]) {
+    if (byName[n]) rig.slide.push({ o: byName[n], base: byName[n].position.clone(), wgt });
+  }
+  // right hand works the laptop
+  for (const [n, wgt] of [["HandR", 1], ["ForearmR", 0.6]]) {
+    if (byName[n]) rig.tap.push({ o: byName[n], base: byName[n].position.clone(), wgt });
+  }
+  if (byName.OtamaMouth) {
+    const c = new THREE.Box3().setFromObject(byName.OtamaMouth).getCenter(new THREE.Vector3());
+    rig.mouth = pivotAt(byName.OtamaMouth, wren.scene.worldToLocal(c));
+  }
+  if (byName.ShoeL && byName.SoleL) {
+    rig.foot = pivotAt(byName.ShoeL, new THREE.Vector3(0.105, 0.02, -0.08));
+    rig.foot.attach(byName.SoleL);
+  }
   window.OakBG = { ready: true };
   console.log("[Oak3D] stage ready,", parts.length, "head parts on pivot");
 }).catch(err => {
   console.error("[Oak3D] load failed, 2D fallback stays on", err);
 });
 
+/* ---------------- per-frame ---------------- */
+const NECK_DIR = new THREE.Vector3(-0.31, -0.95, 0.05).normalize();
+const LANE_SLIDE = [0.15, 0.1, 0.05, 0.0];       // low lanes = low notes = further down the neck
+let slideNow = 0.05, slideTo = 0.05, tapR = 0, mouthOpen = 0;
+let eSm = 0.25, loSm = 0, comboSm = 0, missDip = 0, lastT = performance.now();
+const festCol = new THREE.Color();
+const qTmp = new THREE.Quaternion(), eTmp = new THREE.Euler();
+
 function tick() {
   requestAnimationFrame(tick);
+  const tNow = performance.now();
+  const dt = Math.min(0.05, (tNow - lastT) / 1000); lastT = tNow;
   const gm = window.OakGame;
-  let phase;
-  if (gm && gm.playing && !gm.paused) {
+  const live = gm && gm.playing && !gm.paused;
+  const quiet = calm();
+  let phase, eTarget = 0.28, loTarget = 0, combo = 0;
+  if (live) {
     // live beat map when present (v3), fixed bpm otherwise
     phase = gm.liveBeat ? gm.liveBeat.idx + gm.liveBeat.phase
                         : Math.max(0, gm.time()) / (60 / gm.bpm);
-    // drain hit events -> flash the stage in lane color
+    eTarget = gm.energy ? gm.energy.e : 0.5;
+    loTarget = gm.energy ? gm.energy.lo : 0;
+    combo = gm.combo || 0;
+    // drain hit events -> the lane's can fires, the washes take its colour
     while (gm.hits.length) {
       const h = gm.hits.shift();
+      const strong = h.grade === "perfect" ? 1 : h.grade === "great" ? 0.7 : 0.45;
+      cans[h.lane].glow = Math.max(cans[h.lane].glow, strong);
       flash.color.setHex(LANE_RGB[h.lane]);
-      flashPower = h.grade === "perfect" ? 26 : 14;
+      flashPower = Math.max(flashPower, quiet ? 6 : (h.grade === "perfect" ? 22 : 12));
+      tmpCol.setHex(LANE_RGB[h.lane]);
+      (h.lane < 2 ? washColL : washColR).lerp(tmpCol, 0.6);
+      slideTo = LANE_SLIDE[h.lane];
+      tapR = 1; mouthOpen = 1;
     }
+    if (gm.missAt && tNow - gm.missAt < 60) missDip = 1;
   } else {
-    phase = performance.now() / 1000 * 0.45;        // slow idle sway on menus
+    phase = tNow / 1000 * 0.45;        // slow idle sway on menus
+    if (gm) gm.hits.length = 0;
   }
-  const sway = Math.sin(phase * Math.PI);           // one full lean per 2 beats
-  charGroup.rotation.z = sway * 0.045;
-  charGroup.position.y = -Math.abs(Math.sin(phase * Math.PI)) * 0.02;
-  const beatPulse = Math.pow(Math.max(0, Math.cos(phase * 2 * Math.PI)), 3);
-  headPivot.rotation.x = beatPulse * 0.14;          // nod lands on each beat
-  flashPower *= 0.88;
+  const k = 1 - Math.exp(-dt * 3);
+  eSm += (eTarget - eSm) * k;
+  loSm += (loTarget - loSm) * (1 - Math.exp(-dt * 14));
+  comboSm += (Math.min(1, combo / 60) - comboSm) * k;
+  missDip *= Math.exp(-dt * 2.2);
+  const beat = Math.pow(Math.max(0, Math.cos(phase * 2 * Math.PI)), 3);   // 1 on the beat
+  const room = (0.55 + 0.45 * eSm) * (1 - 0.45 * missDip);                // how lit the room is
+
+  // performer
+  const swayAmp = 0.03 + 0.035 * eSm;
+  charGroup.rotation.z = Math.sin(phase * Math.PI) * swayAmp;             // one full lean per 2 beats
+  charGroup.position.y = -Math.abs(Math.sin(phase * Math.PI)) * (0.015 + 0.02 * eSm);
+  headPivot.rotation.x = beat * (0.1 + 0.1 * eSm);                        // nod lands on each beat
+  headPivot.rotation.z = Math.sin(phase * Math.PI * 0.5) * 0.05;
+  slideNow += (slideTo - slideNow) * (1 - Math.exp(-dt * 16));
+  for (const s of rig.slide) s.o.position.copy(s.base).addScaledVector(NECK_DIR, slideNow * s.wgt);
+  tapR *= Math.exp(-dt * 11); mouthOpen *= Math.exp(-dt * 7);
+  for (const s of rig.tap) s.o.position.set(s.base.x, s.base.y + (0.035 * tapR - 0.012) * s.wgt, s.base.z);
+  if (rig.mouth) rig.mouth.scale.set(1 + 0.25 * mouthOpen, 1 + 1.3 * mouthOpen, 1 + 0.3 * mouthOpen);
+  if (rig.foot) rig.foot.rotation.x = -0.3 * Math.pow(Math.max(0, -Math.cos(phase * 2 * Math.PI)), 2);
+
+  // cans: a slow idle sweep, a hard punch on their lane's hits
+  for (const c of cans) {
+    c.glow *= Math.exp(-dt * (quiet ? 2.5 : 5.5));
+    const idle = 0.1 + 0.3 * eSm + (quiet ? 0 : 0.12 * beat * eSm);
+    const p = (idle + c.glow * (quiet ? 0.5 : 1.25)) * (1 - 0.6 * missDip);
+    c.mat.uniforms.uPower.value = p;
+    c.pool.material.opacity = Math.min(0.5, p * 0.3);
+    const l = 0.25 + Math.min(1, p) * 0.75;
+    c.lens.material.color.setHex(LANE_RGB[c.i]).multiplyScalar(l);
+    const sw = quiet ? 0 : (0.06 + 0.1 * eSm);
+    eTmp.set(Math.sin(phase * Math.PI / 4 + c.i * 1.7) * sw * 0.6, 0, Math.sin(phase * Math.PI / 8 + c.i * 0.9) * sw);
+    c.grp.quaternion.copy(c.base).multiply(qTmp.setFromEuler(eTmp));
+  }
+  washColL.multiplyScalar(Math.exp(-dt * 2)); washColR.multiplyScalar(Math.exp(-dt * 2));
+  washL.color.copy(washColL); washR.color.copy(washColR);
+  washL.intensity = washR.intensity = quiet ? 4 : 9;
+
+  // house lights follow the song's energy; a miss makes the room sag
+  ambient.intensity = 0.55 + 0.5 * room;
+  key.intensity = 30 + 40 * room + (quiet ? 0 : 10 * loSm);
+  wallWash.intensity = 6 + 14 * room;
+  rim1.intensity = 5 + 9 * eSm; rim2.intensity = 5 + 9 * eSm;
+  flashPower *= Math.exp(-dt * 7.5);
   flash.intensity = flashPower;
+
+  // festoons twinkle, alternating bulbs on the beat
+  const beatIdx = Math.floor(phase);
+  for (let i = 0; i < festoon.pts.length; i++) {
+    const on = quiet ? 0.75 : ((i + beatIdx) % 2 ? 0.45 + 0.55 * beat : 0.55);
+    festCol.setHex(FEST_COL[i % 5]).multiplyScalar(on * (0.55 + 0.6 * eSm) * (1 - 0.5 * missDip));
+    festoon.mesh.setColorAt(i, festCol);
+  }
+  festoon.mesh.instanceColor.needsUpdate = true;
+
+  // woofers push on the low end
+  const wz = 0.235 + 0.03 * loSm;
+  for (let i = 0; i < woofers.length; i += 2) { woofers[i].position.z = wz; woofers[i + 1].position.z = wz + 0.01; }
+
+  // camera: a slow handheld drift, leaning in a little when the song lifts
+  const t = tNow / 1000;
+  const drift = quiet ? 0.3 : 1;
+  camera.position.set(
+    camBase.x + Math.sin(t * 0.21) * 0.07 * drift,
+    camBase.y + Math.sin(t * 0.17 + 1.3) * 0.025 * drift,
+    camBase.z - 0.08 * eSm * drift - (quiet ? 0 : 0.015 * loSm));
+  camera.lookAt(camLook.x + Math.sin(t * 0.13) * 0.03 * drift, camLook.y, camLook.z);
+
+  postMat.uniforms.uLift.value = quiet ? 0 : Math.min(0.06, flashPower * 0.002);
+  postMat.uniforms.uTint.value.copy(flash.color);
+  renderer.setRenderTarget(rt);
   renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  renderer.render(postScene, postCam);
 }
 tick();
 </script>
